@@ -1,0 +1,16 @@
+state.json
+output/
+__pycache__/
+.venv/
+.pytest_cache/
+build/
+dist/
+release/
+*.egg-info/
+*.py[cod]
+playwright-report/
+test-results/
+.playwright-cli/
+vendor/playwright-browsers/
+vendor/pyweixin/
+vendor/zsxq-cli/
