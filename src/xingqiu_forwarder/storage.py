@@ -679,6 +679,9 @@ class Storage:
                     (key, json.dumps(value), now),
                 )
 
+    def commit_monitor_disabled(self) -> None:
+        self.set_setting("monitor_enabled", False)
+
     def set_planet_enabled(self, planet_id: str, enabled: bool) -> None:
         with self.transaction() as connection:
             row = connection.execute(

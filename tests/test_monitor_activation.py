@@ -70,6 +70,9 @@ class _Storage:
         self.settings["skill_interval"] = skill_minutes
         self.settings["browser_interval"] = browser_hours
 
+    def commit_monitor_disabled(self):
+        self.settings["monitor_enabled"] = False
+
 
 def _candidate(topic_id: str) -> TopicCandidate:
     return TopicCandidate(
@@ -253,7 +256,7 @@ def test_missing_route_planet_is_rejected_without_side_effects() -> None:
     assert storage.commits == []
 
 
-def test_activation_reports_schedule_restore_failure() -> None:
+def test_activation_restore_failure_removes_new_schedule_and_stays_disabled() -> None:
     storage = _Storage()
     storage.commit_monitor_activation = Mock(side_effect=RuntimeError("数据库失败"))
     source = Mock()
@@ -262,8 +265,11 @@ def test_activation_reports_schedule_restore_failure() -> None:
     scheduler.install.return_value = SchedulerSnapshot(())
     scheduler.restore.side_effect = RuntimeError("恢复失败")
 
-    with pytest.raises(MonitorActivationError, match="后台计划回滚失败"):
+    with pytest.raises(MonitorActivationError, match="已移除后台计划"):
         MonitorActivationService(storage, source, scheduler).activate()
+
+    scheduler.remove.assert_called_once_with()
+    assert storage.settings["monitor_enabled"] is False
 
 
 def test_interval_update_rolls_schedule_back_when_storage_commit_fails() -> None:
@@ -278,3 +284,18 @@ def test_interval_update_rolls_schedule_back_when_storage_commit_fails() -> None
         MonitorIntervalService(storage, scheduler).update(5, 2)
 
     scheduler.restore.assert_called_once_with(previous)
+
+
+def test_interval_restore_failure_safely_disables_monitoring() -> None:
+    storage = _Storage()
+    storage.settings["monitor_enabled"] = True
+    storage.commit_monitor_intervals = Mock(side_effect=RuntimeError("数据库失败"))
+    scheduler = Mock()
+    scheduler.install.return_value = SchedulerSnapshot(())
+    scheduler.restore.side_effect = RuntimeError("恢复失败")
+
+    with pytest.raises(MonitorActivationError, match="已移除后台计划并停用监控"):
+        MonitorIntervalService(storage, scheduler).update(5, 2)
+
+    scheduler.remove.assert_called_once_with()
+    assert storage.settings["monitor_enabled"] is False

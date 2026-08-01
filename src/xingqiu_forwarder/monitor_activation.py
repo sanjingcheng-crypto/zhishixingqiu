@@ -34,6 +34,8 @@ class MonitorStorage(Protocol):
         self, skill_minutes: int, browser_hours: int
     ) -> None: ...
 
+    def commit_monitor_disabled(self) -> None: ...
+
 
 class TopicSource(Protocol):
     def discover_owner_topics(
@@ -53,6 +55,8 @@ class TaskScheduler(Protocol):
     ) -> SchedulerSnapshot: ...
 
     def restore(self, snapshot: SchedulerSnapshot) -> None: ...
+
+    def remove(self) -> None: ...
 
 
 class MonitorActivationService:
@@ -140,15 +144,25 @@ class MonitorActivationService:
         try:
             self.storage.commit_monitor_activation(baselines)
         except Exception as error:
-            rollback_error: Exception | None = None
             try:
                 self.scheduler.restore(previous_schedule)
             except Exception as remove_error:
-                rollback_error = remove_error
-            detail = f"持久化监控状态失败：{error}"
-            if rollback_error is not None:
-                detail += f"；后台计划回滚失败：{rollback_error}"
-            raise MonitorActivationError("commit_failed", detail) from error
+                try:
+                    self.scheduler.remove()
+                except Exception as disable_error:
+                    raise MonitorActivationError(
+                        "rollback_failed",
+                        f"持久化监控状态失败：{error}；后台计划恢复失败："
+                        f"{remove_error}；安全停用也失败：{disable_error}",
+                    ) from error
+                raise MonitorActivationError(
+                    "commit_failed",
+                    f"持久化监控状态失败：{error}；旧计划无法恢复，"
+                    "已移除后台计划并保持监控停用",
+                ) from error
+            raise MonitorActivationError(
+                "commit_failed", f"持久化监控状态失败：{error}"
+            ) from error
 
         return MonitorActivationResult(tuple(initialized))
 
@@ -186,9 +200,19 @@ class MonitorIntervalService:
                 try:
                     self.scheduler.restore(previous_schedule)
                 except Exception as restore_error:
+                    try:
+                        self.scheduler.remove()
+                        self.storage.commit_monitor_disabled()
+                    except Exception as disable_error:
+                        raise MonitorActivationError(
+                            "rollback_failed",
+                            f"检测频率保存失败：{error}；后台计划恢复失败："
+                            f"{restore_error}；安全停用也失败：{disable_error}",
+                        ) from error
                     raise MonitorActivationError(
-                        "rollback_failed",
-                        f"检测频率保存失败：{error}；后台计划回滚失败：{restore_error}",
+                        "commit_failed",
+                        f"检测频率保存失败：{error}；旧计划无法恢复，"
+                        "已移除后台计划并停用监控",
                     ) from error
             raise MonitorActivationError(
                 "commit_failed", f"检测频率保存失败：{error}"
