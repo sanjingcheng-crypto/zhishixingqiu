@@ -213,6 +213,9 @@ class MainWindow(QWidget):
             remaining_ms = max(0, int((deadline - time.monotonic()) * 1000))
             if thread.wait(remaining_ms):
                 continue
+            if getattr(thread, "cooperative_cancellation", False):
+                thread.wait()
+                continue
             # Terminal shutdown fallback: leaving a live QThread to Qt's object
             # destruction aborts the whole process and can leave SQLite WAL files dirty.
             thread.terminate()
@@ -2374,6 +2377,8 @@ class MainWindow(QWidget):
         self.group_file_status.setToolTip(detail)
 
     def _group_import_succeeded(self, names: list[str]) -> None:
+        if self.group_import_outcome != "running":
+            return
         try:
             self.context.storage.replace_target_groups(names)
             self.context.storage.set_setting("real_send_confirmation_signature", "")
@@ -2404,7 +2409,7 @@ class MainWindow(QWidget):
         if self.group_import_outcome == "cancelled":
             self.group_file_status.setText("导入已取消；当前目标群列表没有改变。")
         elif self.group_import_outcome == "timeout":
-            self.group_file_status.setText("验证超时并已停止等待；当前目标群列表没有改变。")
+            self.group_file_status.setText("验证超时；作业已在安全检查点取消，当前目标群列表没有改变。")
         self.refresh_all()
 
     def _group_import_timed_out(self) -> None:
@@ -2418,7 +2423,7 @@ class MainWindow(QWidget):
         QMessageBox.warning(
             self,
             "群配置验证超时",
-            "批量验证超过 2 分钟，已停止等待。当前目标群列表没有改变。",
+            "批量验证超过 2 分钟，已请求取消；应用会等待作业在安全检查点结束，当前目标群列表不会改变。",
         )
 
     def _add_group(self) -> None:

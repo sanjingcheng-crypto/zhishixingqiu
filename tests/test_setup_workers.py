@@ -92,3 +92,18 @@ def test_group_import_failure_does_not_emit_partial_success(qtbot) -> None:
 
     assert results == []
     assert failures == ["群“错误群”验证失败：微信群不存在"]
+
+
+def test_group_import_cancel_requested_during_last_validation_discards_result(qtbot) -> None:
+    wechat = Mock()
+    thread = GroupImportThread(wechat, ["群一"])
+    wechat.validate_target.side_effect = lambda *_args, **_kwargs: thread.request_cancel()
+    results = []
+    cancelled = []
+    thread.succeeded.connect(results.append)
+    thread.cancelled.connect(lambda: cancelled.append(True))
+
+    thread.run()
+
+    assert results == []
+    assert cancelled == [True]

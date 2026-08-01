@@ -3,7 +3,7 @@ from __future__ import annotations
 import base64
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
 from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QApplication, QDialog, QFileDialog, QMessageBox, QPushButton, QWidget
@@ -262,6 +262,33 @@ def test_save_intervals_delegates_atomic_update_to_headless_service(
 
     service_factory.assert_called_once_with(window.context.storage, scheduler)
     service.update.assert_called_once_with(5, 2)
+
+
+def test_shutdown_waits_for_cooperative_job_without_terminating() -> None:
+    cooperative = Mock(
+        cooperative_cancellation=True,
+        isRunning=Mock(return_value=True),
+    )
+    cooperative.wait.side_effect = [False, True]
+    window = SimpleNamespace(
+        health_refresh_timer=Mock(),
+        planet_list_timeout=Mock(),
+        group_validation_timeout=Mock(),
+        group_import_timeout=Mock(),
+        unified_login_thread=cooperative,
+        browser_login_thread=None,
+        manual_latest_thread=None,
+        owner_posts_thread=None,
+        planet_list_thread=None,
+        group_validation_thread=None,
+        group_import_thread=None,
+    )
+
+    MainWindow.shutdown_background_tasks(window, timeout_ms=0)
+
+    cooperative.requestInterruption.assert_called_once_with()
+    assert cooperative.wait.call_args_list == [call(0), call()]
+    cooperative.terminate.assert_not_called()
 
 
 def test_unverifiable_web_account_is_accepted_from_group_access_without_prompt() -> None:
