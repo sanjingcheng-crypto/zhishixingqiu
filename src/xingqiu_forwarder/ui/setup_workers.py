@@ -36,25 +36,14 @@ class GroupValidationThread(QThread):
         self.name = name
 
     def run(self) -> None:
-        details = None
-        error: Exception | None = None
-        for attempt in range(2):
-            try:
-                details_method = getattr(type(self.wechat), "validate_target_details", None)
-                if callable(details_method):
-                    details = self.wechat.validate_target_details(self.name)
-                else:
-                    self.wechat.validate_target(self.name, require_group=True)
-                    details = None
-                error = None
-                break
-            except Exception as current_error:
-                error = current_error
-                if attempt == 0 and not self.isInterruptionRequested():
-                    self.msleep(300)
-                    continue
-                break
-        if error is not None:
+        try:
+            details_method = getattr(type(self.wechat), "validate_target_details", None)
+            if callable(details_method):
+                details = self.wechat.validate_target_details(self.name)
+            else:
+                self.wechat.validate_target(self.name, require_group=True)
+                details = None
+        except Exception as error:
             if not self.isInterruptionRequested():
                 self.failed.emit(str(error))
             return

@@ -154,7 +154,7 @@ class SendController(QObject):
         self.current_post_id = post_id
         self.input_token = self.context.input_monitor.token()
         self.overlay.show_preparing(5)
-        self.status_changed.emit("等待发送最新一篇到目标群")
+        self.status_changed.emit("等待发送文章到目标")
 
     def resume_post_from_record(self, post_id: int) -> None:
         if self.thread is not None or self.pending_test_path is not None:
@@ -228,6 +228,7 @@ class SendController(QObject):
             self.overlay.show_paused()
             self.collapse_timer.start(30_000)
             self.status_changed.emit("已因用户操作暂停")
+            self.current_post_id = None
             return
         if self.pending_test_path is not None:
             self.overlay.show_sending(1, 1, 1, 1)
@@ -286,16 +287,19 @@ class SendController(QObject):
             self.overlay.show_paused()
             self.collapse_timer.start(30_000)
             self.status_changed.emit("已因用户操作暂停")
+            self.current_post_id = None
             return
         if result.status == "uncertain":
             self.focus_requested.emit()
             self.current_uncertain_delivery_id = None if result.delivery is None else result.delivery.id
             self.overlay.show_uncertain(result.detail or "请检查微信中的发送结果")
             self.status_changed.emit("发送结果待确认")
+            self.current_post_id = None
             return
         self.focus_requested.emit()
         self.overlay.show_error(result.detail or "微信发送失败")
         self.status_changed.emit("微信发送失败")
+        self.current_post_id = None
 
     def _continue(self) -> None:
         self.collapse_timer.stop()

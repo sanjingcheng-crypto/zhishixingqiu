@@ -103,3 +103,12 @@ def test_main_window_exposes_v2_routes_and_article_columns(qtbot, tmp_path, monk
     storage.set_setting("onboarding_version", 2)
     storage.set_setting("test_send_completed_at", "2026-07-30T15:30:00+08:00")
     assert window._basic_configuration_ready(storage.list_forward_routes()) is True
+
+    storage.upsert_monitored_planet("planet-2", "第二星球", "owner-2", "星主二")
+    storage.upsert_monitored_planet("planet-3", "第三星球", "owner-3", "星主三")
+    window.refresh_all()
+
+    assert window.planet_summary.text() == "1 个"
+    assert window.planet_summary.toolTip() == "测试星球"
+    assert window.owner_summary.text() == "星主"
+    assert window.owner_summary.toolTip() == "星主"

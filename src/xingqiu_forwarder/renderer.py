@@ -118,11 +118,13 @@ class PostRenderer:
         blocks: list[ContentBlock] = []
 
         def append_paragraph(paragraph: str) -> None:
-            if not paragraph:
-                blocks.append(ContentBlock(kind="gap", height=28))
-                return
-            for line in self._wrap_line(draw, paragraph):
-                blocks.append(ContentBlock(kind="text", height=48, text=line))
+            normalized = paragraph.replace("\r\n", "\n").replace("\r", "\n")
+            for paragraph_line in normalized.split("\n"):
+                if not paragraph_line:
+                    blocks.append(ContentBlock(kind="gap", height=28))
+                    continue
+                for line in self._wrap_line(draw, paragraph_line):
+                    blocks.append(ContentBlock(kind="text", height=48, text=line))
 
         for paragraph in body.replace("\r\n", "\n").split("\n"):
             append_paragraph(paragraph)

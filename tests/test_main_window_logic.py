@@ -216,6 +216,57 @@ def test_enable_monitor_initializes_owner_topic_baseline_before_scheduling(
     scheduler.install.assert_called_once_with(2, 1)
 
 
+def test_enable_monitor_uses_web_fallback_when_cli_skill_is_disabled(monkeypatch) -> None:
+    storage = _Storage()
+    storage.settings.update(
+        {
+            "known_topic_ids": ["old-topic"],
+            "owner_topic_baseline": None,
+            "skill_interval": 2,
+            "browser_interval": 1,
+        }
+    )
+    zsxq = Mock()
+    zsxq.owner_topic_ids.side_effect = RuntimeError(
+        "error: get_group_topics: MCP tool error: skill permission is not enabled"
+    )
+    scheduler = Mock()
+    browser = Mock()
+    browser.fetch_owner_topic_ids.return_value = ["web-topic"]
+    browser_factory = Mock(return_value=browser)
+    monkeypatch.setattr(
+        "xingqiu_forwarder.ui.main_window.KnowledgePlanetBrowser",
+        browser_factory,
+    )
+    monkeypatch.setattr(
+        "xingqiu_forwarder.ui.main_window.WindowsTaskScheduler",
+        Mock(return_value=scheduler),
+    )
+    window = SimpleNamespace(
+        context=SimpleNamespace(
+            storage=storage,
+            zsxq=zsxq,
+            paths=Path("browser-profile"),
+        ),
+        refresh_all=Mock(),
+    )
+
+    MainWindow._enable_monitor(window)
+
+    browser_factory.assert_called_once_with(window.context.paths)
+    browser.fetch_owner_topic_ids.assert_called_once_with(
+        group_id="group-1",
+        group_name=storage.settings["planet_name"],
+        owner_id="owner-1",
+        owner_name=storage.settings["owner_name"],
+        limit=30,
+    )
+    assert storage.settings["owner_topic_baseline"] == ["web-topic"]
+    assert storage.settings["known_topic_ids"] == ["old-topic", "web-topic"]
+    assert storage.settings["monitor_enabled"] is True
+    scheduler.install.assert_called_once_with(2, 1)
+
+
 def test_enable_monitor_stays_paused_when_topic_baseline_cannot_be_read(
     monkeypatch,
 ) -> None:
@@ -374,15 +425,110 @@ def test_skill_authorization_without_web_identity_is_not_reported_as_logged_in(
     information.assert_not_called()
 
 
+def test_account_switch_preserves_current_selection_until_new_identity_is_verified(
+    monkeypatch,
+) -> None:
+    monkeypatch.setattr(QMessageBox, "warning", Mock(return_value=QMessageBox.Yes))
+    storage = _Storage()
+    clear_selection = Mock()
+    window = SimpleNamespace(
+        unified_login_thread=None,
+        browser_login_thread=None,
+        context=SimpleNamespace(storage=storage),
+        account_switch_previous_user_id="",
+        account_switch_previous_user_name="",
+        account_switch_pending=False,
+        _clear_account_selection=clear_selection,
+        refresh_all=Mock(),
+        _start_unified_login=Mock(),
+    )
+
+    MainWindow._start_account_switch(window)
+
+    clear_selection.assert_not_called()
+    assert storage.settings["planet_id"] == "group-1"
+    assert window.account_switch_pending is True
+    window._start_unified_login.assert_called_once_with(switch_account=True)
+
+
+def test_verified_account_switch_clears_old_selection_before_saving_new_identity() -> None:
+    storage = _Storage()
+    window = SimpleNamespace(
+        account_switch_pending=True,
+        context=SimpleNamespace(storage=storage),
+        _clear_account_selection=Mock(),
+        _set_account_status=Mock(),
+        _load_planets=Mock(),
+        account_hint=Mock(),
+    )
+
+    MainWindow._unified_login_succeeded(
+        window,
+        UnifiedLoginResult(ZsxqIdentity("user-2", "新用户"), None),
+    )
+
+    window._clear_account_selection.assert_called_once_with()
+    assert storage.settings["skill_user_id"] == "user-2"
+    assert window.account_switch_pending is False
+
+
 def test_validation_failure_returns_focus_to_application(monkeypatch) -> None:
     critical = Mock()
     monkeypatch.setattr(QMessageBox, "critical", critical)
-    window = SimpleNamespace(_activate_main_window=Mock())
+    window = SimpleNamespace(
+        _activate_main_window=Mock(),
+        send_controller=SimpleNamespace(overlay=Mock()),
+    )
 
     MainWindow._group_validation_failed(window, "瞬时错误")
 
     window._activate_main_window.assert_called_once_with()
+    window.send_controller.overlay.hide.assert_called_once_with()
     critical.assert_called_once()
+
+
+def test_route_validation_shows_blocking_overlay_before_worker_starts(monkeypatch) -> None:
+    created = {}
+
+    class _Signal:
+        def connect(self, callback) -> None:
+            self.callback = callback
+
+    class _Thread:
+        def __init__(self, wechat, name) -> None:
+            created["wechat"] = wechat
+            created["name"] = name
+            self.succeeded_details = _Signal()
+            self.failed = _Signal()
+            self.finished = _Signal()
+            self.start = Mock()
+
+    monkeypatch.setattr(
+        "xingqiu_forwarder.ui.main_window.GroupValidationThread",
+        _Thread,
+    )
+    overlay = Mock()
+    window = SimpleNamespace(
+        send_controller=SimpleNamespace(is_busy=lambda: False, overlay=overlay),
+        context=SimpleNamespace(wechat=object()),
+        pending_route_planet_id="",
+        group_name=Mock(),
+        route_planet_combo=Mock(),
+        add_group_button=Mock(),
+        group_file_status=Mock(),
+        group_validation_thread=None,
+        group_validation_timeout=Mock(),
+        _route_validation_succeeded=Mock(),
+        _group_validation_failed=Mock(),
+        _group_validation_finished=Mock(),
+    )
+
+    MainWindow._start_route_validation(window, "planet-1", "测试群")
+
+    overlay.show_automation.assert_called_once_with("测试群")
+    assert created["name"] == "测试群"
+    window.group_validation_timeout.start.assert_called_once_with()
+    window.group_validation_thread.start.assert_called_once_with()
 
 
 def test_validation_finished_restores_csv_import_availability() -> None:
@@ -398,6 +544,7 @@ def test_validation_finished_restores_csv_import_availability() -> None:
         route_planet_combo=Mock(),
         add_group_button=Mock(),
         import_groups_button=Mock(),
+        send_controller=SimpleNamespace(overlay=Mock()),
         refresh_all=Mock(),
         _activate_main_window=Mock(),
     )

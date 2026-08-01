@@ -97,3 +97,47 @@ def test_test_send_completion_requests_application_focus(qtbot, tmp_path) -> Non
 
     focused.assert_called_once_with()
     assert overlay.title.text() == "需要处理"
+
+def test_send_completed_clears_post_id_on_paused(qtbot, tmp_path) -> None:
+    storage = Storage(tmp_path / "state.db", PlaintextProtector())
+    context = SimpleNamespace(storage=storage, input_monitor=Mock())
+    overlay = SendOverlay()
+    qtbot.addWidget(overlay)
+    controller = SendController(context, overlay)
+    controller.current_post_id = 42
+
+    controller._send_completed(SendResult("paused"))
+
+    assert controller.current_post_id is None
+    overlay.hide()
+    assert not controller.is_busy()
+
+
+def test_send_completed_clears_post_id_on_uncertain(qtbot, tmp_path) -> None:
+    storage = Storage(tmp_path / "state.db", PlaintextProtector())
+    context = SimpleNamespace(storage=storage, input_monitor=Mock())
+    overlay = SendOverlay()
+    qtbot.addWidget(overlay)
+    controller = SendController(context, overlay)
+    controller.current_post_id = 42
+
+    controller._send_completed(SendResult("uncertain"))
+
+    assert controller.current_post_id is None
+    overlay.hide()
+    assert not controller.is_busy()
+
+
+def test_send_completed_clears_post_id_on_failed(qtbot, tmp_path) -> None:
+    storage = Storage(tmp_path / "state.db", PlaintextProtector())
+    context = SimpleNamespace(storage=storage, input_monitor=Mock())
+    overlay = SendOverlay()
+    qtbot.addWidget(overlay)
+    controller = SendController(context, overlay)
+    controller.current_post_id = 42
+
+    controller._send_completed(SendResult("failed", detail="timeout"))
+
+    assert controller.current_post_id is None
+    overlay.hide()
+    assert not controller.is_busy()

@@ -78,19 +78,29 @@ class UnifiedLoginThread(QThread):
                 except Exception:
                     skill_identity = None
             if skill_identity is None:
-                self.progress.emit("请在专用浏览器登录并同意 Skill 授权")
-                device = self.cli.begin_device_authorization()
-                skill_identity = self.browser.authorize_skill_oauth(
-                    device.verification_uri_complete,
-                    lambda: self.cli.finish_device_authorization(device.device_code),
-                    force_relogin=self.switch_account,
-                )
+                attempts = 2 if self.switch_account and self.previous_user_id else 1
+                for attempt in range(attempts):
+                    self.progress.emit("请在专用浏览器登录并同意 Skill 授权")
+                    device = self.cli.begin_device_authorization()
+                    skill_identity = self.browser.authorize_skill_oauth(
+                        device.verification_uri_complete,
+                        lambda device_code=device.device_code: self.cli.finish_device_authorization(
+                            device_code
+                        ),
+                        force_relogin=self.switch_account,
+                    )
+                    if skill_identity.user_id != self.previous_user_id:
+                        break
+                    self.cli.logout()
+                    if attempt + 1 < attempts:
+                        self.progress.emit(
+                            "仍是原账号，正在重新打开一次全新的授权窗口"
+                        )
                 if (
                     self.switch_account
                     and self.previous_user_id
                     and skill_identity.user_id == self.previous_user_id
                 ):
-                    self.cli.logout()
                     raise RuntimeError(
                         "仍检测到原知识星球账号；请在授权页面切换到新账号后重试"
                     )

@@ -183,7 +183,14 @@ class OwnerPostsService:
         required: dict[str, str],
         cache: OwnerPostsCache | None,
     ) -> OwnerPostsResult:
-        fetched = self._fetch(required)
+        try:
+            fetched = self._fetch(required)
+        except Exception:
+            if cache is not None and cache.posts:
+                return OwnerPostsResult(
+                    cache.posts, 'cached', new_count=0, had_cache=True,
+                )
+            raise
         recent = tuple(fetched[:ARTICLE_CACHE_LIMIT])
         try:
             observed = self._recent_observed(required) or tuple(

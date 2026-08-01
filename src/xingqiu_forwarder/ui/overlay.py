@@ -13,6 +13,7 @@ class SendOverlay(QWidget):
 
     COLORS = {
         "preparing": QColor("#C47B14"),
+        "automation": QColor("#0F766E"),
         "sending": QColor("#0F766E"),
         "paused": QColor("#C47B14"),
         "success": QColor("#21875B"),
@@ -134,6 +135,21 @@ class SendOverlay(QWidget):
                 f"目标 {group_index}/{group_count} · {target_label}{name}\n"
                 f"{item_label} {page_index}/{page_count}"
             )
+        self.continue_button.hide()
+        self.postpone_button.hide()
+        self.details_button.hide()
+        self._move_to_anchor_center()
+        self.show()
+        self.raise_()
+        self.update()
+
+    def show_automation(self, target_name: str) -> None:
+        self._set_actionable(False)
+        self.timer.stop()
+        self._state = "automation"
+        self._progress = 0.0
+        self._set_copy("正在验证微信目标", "请暂时不要操作鼠标和键盘")
+        self.progress_label.setText(f"{target_name}\n只验证目标，不会发送消息")
         self.continue_button.hide()
         self.postpone_button.hide()
         self.details_button.hide()

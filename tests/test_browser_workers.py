@@ -135,13 +135,15 @@ def test_unified_login_switches_account_by_logging_out_and_forcing_oauth(qtbot) 
 
 def test_switch_account_rejects_same_identity_and_logs_it_out_again(qtbot) -> None:
     browser = Mock()
-    browser.authorize_skill_oauth.return_value = ZsxqIdentity("user-1", "原用户")
+    browser.authorize_skill_oauth.side_effect = [
+        ZsxqIdentity("user-1", "原用户"),
+        ZsxqIdentity("user-1", "原用户"),
+    ]
     cli = Mock()
-    cli.begin_device_authorization.return_value = DeviceAuthorization(
-        "device-code",
-        "user-code",
-        "https://garden.zsxq.com/authorize",
-    )
+    cli.begin_device_authorization.side_effect = [
+        DeviceAuthorization("device-code-1", "user-code-1", "https://garden.zsxq.com/authorize"),
+        DeviceAuthorization("device-code-2", "user-code-2", "https://garden.zsxq.com/authorize"),
+    ]
     thread = UnifiedLoginThread(
         browser,
         cli,
@@ -158,4 +160,42 @@ def test_switch_account_rejects_same_identity_and_logs_it_out_again(qtbot) -> No
     assert results == []
     assert len(failures) == 1
     assert "仍检测到原知识星球账号" in str(failures[0])
+    assert browser.authorize_skill_oauth.call_count == 2
+    assert cli.logout.call_count == 3
+
+
+def test_switch_account_reopens_authorization_once_when_first_result_is_old_account(qtbot) -> None:
+    browser = Mock()
+    browser.authorize_skill_oauth.side_effect = [
+        ZsxqIdentity("user-1", "原用户"),
+        ZsxqIdentity("user-2", "新用户"),
+    ]
+    cli = Mock()
+    cli.begin_device_authorization.side_effect = [
+        DeviceAuthorization("device-code-1", "user-code-1", "https://garden.zsxq.com/authorize"),
+        DeviceAuthorization("device-code-2", "user-code-2", "https://garden.zsxq.com/authorize"),
+    ]
+    thread = UnifiedLoginThread(
+        browser,
+        cli,
+        switch_account=True,
+        previous_user_id="user-1",
+    )
+    results = []
+    failures = []
+    progress = []
+    thread.succeeded.connect(results.append)
+    thread.failed.connect(failures.append)
+    thread.progress.connect(progress.append)
+
+    thread.run()
+
+    assert failures == []
+    assert results[0].skill_identity == ZsxqIdentity("user-2", "新用户")
+    assert browser.authorize_skill_oauth.call_count == 2
+    assert all(
+        call.kwargs["force_relogin"] is True
+        for call in browser.authorize_skill_oauth.call_args_list
+    )
     assert cli.logout.call_count == 2
+    assert any("重新打开" in message for message in progress)

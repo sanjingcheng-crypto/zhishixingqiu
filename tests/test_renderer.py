@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 from PIL import Image
 
-from xingqiu_forwarder.models import PostPayload
+from xingqiu_forwarder.models import PostComment, PostPayload
 from xingqiu_forwarder.renderer import PostRenderer, RenderLimitError
 from xingqiu_forwarder.security import EncryptedFileVault, PlaintextProtector
 
@@ -60,3 +60,24 @@ def test_renderer_refuses_more_than_configured_page_limit(tmp_path: Path) -> Non
 
     with pytest.raises(RenderLimitError, match="1 张"):
         renderer.render(payload("超长正文" * 200), [])
+
+
+def test_renderer_handles_multiline_comment_text(tmp_path: Path) -> None:
+    post = payload("正文")
+    post = PostPayload(
+        **{
+            **post.to_dict(),
+            "comments": [
+                PostComment(
+                    comment_id="comment-1",
+                    author_name="评论者",
+                    published_at="2026-07-31 21:00",
+                    text="第一行\n第二行\r\n第三行",
+                )
+            ],
+        }
+    )
+
+    pages = PostRenderer(vault(tmp_path)).render(post, [])
+
+    assert pages

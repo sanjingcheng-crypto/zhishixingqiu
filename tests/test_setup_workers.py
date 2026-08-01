@@ -48,12 +48,9 @@ def test_group_validation_thread_preserves_name_on_success(qtbot) -> None:
     assert results == ["测试群"]
 
 
-def test_group_validation_retries_one_transient_failure(qtbot) -> None:
+def test_group_validation_does_not_repeat_ui_automation_after_failure(qtbot) -> None:
     wechat = Mock()
-    wechat.validate_target.side_effect = [
-        RuntimeError("事件无法调用任何订户"),
-        None,
-    ]
+    wechat.validate_target.side_effect = RuntimeError("事件无法调用任何订户")
     thread = GroupValidationThread(wechat, "测试群")
     results = []
     failures = []
@@ -62,9 +59,9 @@ def test_group_validation_retries_one_transient_failure(qtbot) -> None:
 
     thread.run()
 
-    assert wechat.validate_target.call_count == 2
-    assert results == ["测试群"]
-    assert failures == []
+    wechat.validate_target.assert_called_once_with("测试群", require_group=True)
+    assert results == []
+    assert failures == ["事件无法调用任何订户"]
 
 
 def test_group_import_validates_every_name_before_success(qtbot) -> None:

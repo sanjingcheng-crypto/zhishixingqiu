@@ -23,8 +23,8 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\build.ps1
 
 构建会先运行测试，再生成 `dist\星球转发助手`，最后使用 Inno Setup 生成：
 
-- `release\xingqiu-forwarder-2.0.2-setup.exe`
-- `release\xingqiu-forwarder-2.0.2-setup.exe.sha256`
+- `release\xingqiu-forwarder-2.0.9-setup.exe`
+- `release\xingqiu-forwarder-2.0.9-setup.exe.sha256`
 
 安装包按当前 Windows 用户安装，不要求管理员权限；测试图在程序内固定只能发送到“文件传输助手”。
 
