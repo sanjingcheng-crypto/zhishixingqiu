@@ -57,9 +57,3 @@ class UnifiedLoginThread(CooperativeJobThread):
                 previous_user_id=previous_user_id,
             )
         )
-        self.browser = browser
-        self.cli = cli
-        self.group_id = group_id
-        self.force_web_relogin = force_web_relogin
-        self.switch_account = switch_account
-        self.previous_user_id = previous_user_id

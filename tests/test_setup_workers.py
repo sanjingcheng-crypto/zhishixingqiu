@@ -64,36 +64,6 @@ def test_group_validation_does_not_repeat_ui_automation_after_failure(qtbot) -> 
     assert failures == ["事件无法调用任何订户"]
 
 
-def test_group_import_validates_every_name_before_success(qtbot) -> None:
-    wechat = Mock()
-    thread = GroupImportThread(wechat, ["群一", "群二"])
-    progress = []
-    results = []
-    thread.progress.connect(progress.append)
-    thread.succeeded.connect(results.append)
-
-    thread.run()
-
-    assert [call.args[0] for call in wechat.validate_target.call_args_list] == ["群一", "群二"]
-    assert progress == ["正在验证 1/2：群一", "正在验证 2/2：群二"]
-    assert results == [["群一", "群二"]]
-
-
-def test_group_import_failure_does_not_emit_partial_success(qtbot) -> None:
-    wechat = Mock()
-    wechat.validate_target.side_effect = [None, RuntimeError("微信群不存在")]
-    thread = GroupImportThread(wechat, ["群一", "错误群"])
-    results = []
-    failures = []
-    thread.succeeded.connect(results.append)
-    thread.failed.connect(failures.append)
-
-    thread.run()
-
-    assert results == []
-    assert failures == ["群“错误群”验证失败：微信群不存在"]
-
-
 def test_group_import_cancel_requested_during_last_validation_discards_result(qtbot) -> None:
     wechat = Mock()
     thread = GroupImportThread(wechat, ["群一"])

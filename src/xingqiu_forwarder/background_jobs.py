@@ -28,6 +28,10 @@ class CancellationToken:
         if self.cancelled:
             raise JobCancelled("作业已取消")
 
+    def accept_completed_critical_section(self) -> None:
+        """A deferred cancellation cannot undo a critical section already committed."""
+        self._event.clear()
+
 
 @dataclass(frozen=True)
 class UnifiedLoginResult:
@@ -58,12 +62,19 @@ class UnifiedLoginJob:
         cancellation: CancellationToken,
         progress: Callable[[str], None],
     ) -> UnifiedLoginResult:
+        def external_call(operation):
+            try:
+                return operation()
+            except Exception:
+                if not self.switch_account:
+                    cancellation.checkpoint()
+                raise
+
         cancellation.checkpoint()
         if self.switch_account:
             progress("正在退出原知识星球授权")
             cancellation.checkpoint()
             self.cli.logout()
-            cancellation.checkpoint()
             skill_identity = None
         else:
             try:
@@ -78,20 +89,27 @@ class UnifiedLoginJob:
         if skill_identity is None:
             attempts = 2 if self.switch_account and self.previous_user_id else 1
             for attempt in range(attempts):
-                cancellation.checkpoint()
+                if not self.switch_account:
+                    cancellation.checkpoint()
                 progress("请在专用浏览器登录并同意 Skill 授权")
-                device = self.cli.begin_device_authorization()
-                cancellation.checkpoint()
-                skill_identity = self.browser.authorize_skill_oauth(
-                    device.verification_uri_complete,
-                    lambda device_code=device.device_code: self.cli.finish_device_authorization(
-                        device_code
-                    ),
-                    force_relogin=self.switch_account,
-                )
-                if cancellation.cancelled:
-                    if self.switch_account:
-                        self.cli.logout()
+                try:
+                    device = external_call(self.cli.begin_device_authorization)
+                    if not self.switch_account:
+                        cancellation.checkpoint()
+                    skill_identity = external_call(
+                        lambda: self.browser.authorize_skill_oauth(
+                            device.verification_uri_complete,
+                            lambda device_code=device.device_code: self.cli.finish_device_authorization(
+                                device_code
+                            ),
+                            force_relogin=self.switch_account,
+                        )
+                    )
+                except Exception:
+                    if not self.switch_account:
+                        cancellation.checkpoint()
+                    raise
+                if not self.switch_account:
                     cancellation.checkpoint()
                 if skill_identity.user_id != self.previous_user_id:
                     break
@@ -107,26 +125,37 @@ class UnifiedLoginJob:
                     "仍检测到原知识星球账号；请在授权页面切换到新账号后重试"
                 )
 
-        cancellation.checkpoint()
+        if not self.switch_account:
+            cancellation.checkpoint()
         web_identity = None
         if self.group_id:
             progress("正在验证同一浏览器的星球访问权限")
-            cancellation.checkpoint()
+            if not self.switch_account:
+                cancellation.checkpoint()
             if self.force_web_relogin:
                 progress("请在专用浏览器重新登录正确账号")
-                web_identity = self.browser.login_interactive(
-                    self.group_id, force_relogin=True
+                web_identity = external_call(
+                    lambda: self.browser.login_interactive(
+                        self.group_id, force_relogin=True
+                    )
                 )
             else:
                 try:
-                    web_identity = self.browser.check_login(self.group_id)
+                    web_identity = external_call(
+                        lambda: self.browser.check_login(self.group_id)
+                    )
                 except BrowserLoginRequired:
                     cancellation.checkpoint()
                     progress("网页登录已失效，请在专用浏览器重新登录")
-                    web_identity = self.browser.login_interactive(
-                        self.group_id, force_relogin=False
+                    web_identity = external_call(
+                        lambda: self.browser.login_interactive(
+                            self.group_id, force_relogin=False
+                        )
                     )
-            cancellation.checkpoint()
+            if not self.switch_account:
+                cancellation.checkpoint()
+        if self.switch_account:
+            cancellation.accept_completed_critical_section()
         return UnifiedLoginResult(skill_identity, web_identity)
 
 
@@ -147,6 +176,7 @@ class TargetImportJob:
             try:
                 self.wechat.validate_target(name, require_group=True)
             except Exception as error:
+                cancellation.checkpoint()
                 raise RuntimeError(f"群“{name}”验证失败：{error}") from error
             cancellation.checkpoint()
         return self.names

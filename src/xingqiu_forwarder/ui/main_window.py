@@ -2396,6 +2396,8 @@ class MainWindow(QWidget):
         self.refresh_all()
 
     def _group_import_failed(self, detail: str) -> None:
+        if self.group_import_outcome != "running":
+            return
         self.group_import_outcome = "failed"
         self.group_file_status.setText("导入失败；当前目标群列表没有改变。")
         QMessageBox.critical(self, "群配置验证失败", detail)

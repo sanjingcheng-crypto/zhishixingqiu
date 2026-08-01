@@ -10,7 +10,11 @@ from xingqiu_forwarder.background_jobs import (
     TargetImportJob,
     UnifiedLoginJob,
 )
-from xingqiu_forwarder.browser import BrowserLoginRequired, WebIdentity
+from xingqiu_forwarder.browser import (
+    BrowserLoginRequired,
+    BrowserMembershipRequired,
+    WebIdentity,
+)
 from xingqiu_forwarder.zsxq_cli import DeviceAuthorization, ZsxqIdentity
 
 
@@ -69,7 +73,7 @@ def test_switch_login_cancelled_before_logout_does_not_mutate_authorization() ->
     cli.logout.assert_not_called()
 
 
-def test_switch_login_cancelled_after_new_oauth_logs_out_uncommitted_identity() -> None:
+def test_switch_login_defers_cancel_after_logout_until_new_identity_is_complete() -> None:
     token = CancellationToken()
     browser = Mock()
     cli = Mock()
@@ -80,9 +84,98 @@ def test_switch_login_cancelled_after_new_oauth_logs_out_uncommitted_identity() 
         token.cancel() or ZsxqIdentity("user-2", "新用户")
     )
 
+    result = UnifiedLoginJob(browser, cli, switch_account=True).execute(
+        token, lambda _value: None
+    )
+
+    assert result.skill_identity == ZsxqIdentity("user-2", "新用户")
+    cli.logout.assert_called_once_with()
+    assert token.cancelled is False
+
+
+def test_target_import_timeout_wins_when_blocking_validation_then_fails() -> None:
+    token = CancellationToken()
+    wechat = Mock()
+
+    def fail_after_cancel(*_args, **_kwargs):
+        token.cancel()
+        raise RuntimeError("微信调用失败")
+
+    wechat.validate_target.side_effect = fail_after_cancel
+
     with pytest.raises(JobCancelled):
-        UnifiedLoginJob(browser, cli, switch_account=True).execute(
-            token, lambda _value: None
+        TargetImportJob(wechat, ["群一"]).execute(token, lambda _value: None)
+
+
+@pytest.mark.parametrize(
+    "error",
+    [BrowserMembershipRequired("需要加入"), RuntimeError("页面结构变化")],
+)
+def test_unified_login_reports_non_login_web_failures_without_relogin(error) -> None:
+    browser = Mock()
+    browser.check_login.side_effect = error
+    cli = Mock()
+    cli.auth_status.return_value = ZsxqIdentity("user-1", "用户")
+
+    with pytest.raises(type(error), match=str(error)):
+        UnifiedLoginJob(browser, cli, "group-1").execute(
+            CancellationToken(), lambda _value: None
         )
 
+    browser.login_interactive.assert_not_called()
+
+
+def test_unified_login_can_force_web_relogin() -> None:
+    browser = Mock()
+    browser.login_interactive.return_value = WebIdentity("user-1", "用户")
+    cli = Mock()
+    cli.auth_status.return_value = ZsxqIdentity("user-1", "用户")
+
+    result = UnifiedLoginJob(
+        browser, cli, "group-1", force_web_relogin=True
+    ).execute(CancellationToken(), lambda _value: None)
+
+    assert result.web_identity == WebIdentity("user-1", "用户")
+    browser.check_login.assert_not_called()
+
+
+def test_switch_login_retries_old_identity_once_then_accepts_new_identity() -> None:
+    browser = Mock()
+    browser.authorize_skill_oauth.side_effect = [
+        ZsxqIdentity("user-1", "旧用户"),
+        ZsxqIdentity("user-2", "新用户"),
+    ]
+    cli = Mock()
+    cli.begin_device_authorization.side_effect = [
+        DeviceAuthorization("code-1", "one", "https://example.test/one"),
+        DeviceAuthorization("code-2", "two", "https://example.test/two"),
+    ]
+
+    result = UnifiedLoginJob(
+        browser,
+        cli,
+        switch_account=True,
+        previous_user_id="user-1",
+    ).execute(CancellationToken(), lambda _value: None)
+
+    assert result.skill_identity == ZsxqIdentity("user-2", "新用户")
+    assert browser.authorize_skill_oauth.call_count == 2
     assert cli.logout.call_count == 2
+
+
+def test_switch_login_rejects_old_identity_after_retry() -> None:
+    browser = Mock()
+    browser.authorize_skill_oauth.return_value = ZsxqIdentity("user-1", "旧用户")
+    cli = Mock()
+    cli.begin_device_authorization.side_effect = [
+        DeviceAuthorization("code-1", "one", "https://example.test/one"),
+        DeviceAuthorization("code-2", "two", "https://example.test/two"),
+    ]
+
+    with pytest.raises(RuntimeError, match="仍检测到原知识星球账号"):
+        UnifiedLoginJob(
+            browser,
+            cli,
+            switch_account=True,
+            previous_user_id="user-1",
+        ).execute(CancellationToken(), lambda _value: None)
