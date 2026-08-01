@@ -5,7 +5,11 @@ from unittest.mock import Mock
 
 import pytest
 
-from xingqiu_forwarder.browser import ExtractedPost, KnowledgePlanetBrowser
+from xingqiu_forwarder.browser import (
+    BrowserExtractionError,
+    ExtractedPost,
+    KnowledgePlanetBrowser,
+)
 from xingqiu_forwarder.models import PostPayload
 from xingqiu_forwarder.topic_reader import TopicCandidate, TopicScope
 from xingqiu_forwarder.zsxq_cli import ZsxqCliError
@@ -165,6 +169,69 @@ def test_snapshot_skill_permission_uses_webpage_fallback() -> None:
     browser._fetch_post_snapshot_from_web.assert_called_once()
 
 
+def test_cli_and_web_snapshot_normalization_share_the_same_domain_contract() -> None:
+    value = candidate()
+    cli = Mock()
+    cli.topic_info.return_value = {
+        "topic_id": "topic-1",
+        "content": "完整正文",
+        "create_time": value.published_at,
+        "owner": {"user_id": "owner-1", "name": "星主"},
+        "images": [],
+        "files": [],
+    }
+    cli.topic_comments.return_value = [
+        {
+            "comment_id": "c1",
+            "text": "一级评论",
+            "create_time": "2026-07-30T12:05:00+08:00",
+            "owner": {"name": "小王"},
+            "images": [{"url": "https://img.example/comment.png"}],
+        }
+    ]
+    cli_browser = KnowledgePlanetBrowser.__new__(KnowledgePlanetBrowser)
+    cli_browser.cli = cli
+    cli_snapshot = cli_browser.read_topic_snapshot(value)
+    web_snapshot = KnowledgePlanetBrowser.extract_post_snapshot_from_html(
+        """
+        <app-topic>
+          <div class="talk-content-container">完整正文</div>
+          <div class="comment-item" data-comment-id="c1">
+            <span class="author">小王</span>
+            <time datetime="2026-07-30T12:05:00+08:00"></time>
+            <div class="comment-content">一级评论</div>
+            <img src="https://img.example/comment.png">
+          </div>
+        </app-topic>
+        """,
+        value,
+    )
+
+    assert cli_snapshot.payload.text == web_snapshot.payload.text
+    assert [item.to_dict() for item in cli_snapshot.payload.comments] == [
+        item.to_dict() for item in web_snapshot.payload.comments
+    ]
+    assert cli_snapshot.image_urls == web_snapshot.image_urls
+    assert cli_snapshot.pdf_files == web_snapshot.pdf_files
+    assert cli_snapshot.unsupported_attachments == web_snapshot.unsupported_attachments
+
+
+def test_cli_snapshot_rejects_list_summary_when_detail_has_no_body() -> None:
+    browser = KnowledgePlanetBrowser.__new__(KnowledgePlanetBrowser)
+    browser.cli = Mock()
+    browser.cli.topic_info.return_value = {"topic_id": "topic-1"}
+
+    with pytest.raises(BrowserExtractionError, match="缺少完整正文"):
+        browser.read_topic_snapshot(candidate())
+
+
+def test_web_snapshot_rejects_list_summary_when_detail_has_no_body() -> None:
+    with pytest.raises(BrowserExtractionError, match="缺少完整正文"):
+        KnowledgePlanetBrowser.extract_post_snapshot_from_html(
+            "<app-topic></app-topic>", candidate()
+        )
+
+
 def test_posts_without_remote_assets_skip_browser_runtime(tmp_path) -> None:
     browser = KnowledgePlanetBrowser.__new__(KnowledgePlanetBrowser)
     browser.configure_browser_runtime = Mock()
@@ -179,7 +246,10 @@ def test_posts_without_remote_assets_skip_browser_runtime(tmp_path) -> None:
 def test_snapshot_extracts_first_level_and_nested_comments_without_avatars() -> None:
     html = """
     <app-topic>
-      <div class="talk-content-container">编辑后的正文</div>
+      <div class="talk-content-container">
+        编辑后的正文
+        <img src="https://img.example/body.png">
+      </div>
       <div class="comment-item" data-comment-id="c1">
         <span class="author">小王</span><time datetime="2026-07-30T12:05:00+08:00"></time>
         <div class="comment-content">一级评论 😊 <a href="https://example.com">链接</a></div>
@@ -195,7 +265,7 @@ def test_snapshot_extracts_first_level_and_nested_comments_without_avatars() -> 
     </app-topic>
     """
 
-    result = KnowledgePlanetBrowser.extract_post_snapshot_from_html(html, fallback())
+    result = KnowledgePlanetBrowser.extract_post_snapshot_from_html(html, candidate())
 
     assert result.payload.text == "编辑后的正文"
     assert [comment.comment_id for comment in result.payload.comments] == ["c1", "c2"]

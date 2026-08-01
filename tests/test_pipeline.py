@@ -261,11 +261,55 @@ def test_selected_cached_post_skips_fragile_topic_stream_reload(tmp_path: Path) 
 
     preparation = pipeline.prepare_manual_send(
         "cached-topic",
-        selected_post=cached,
+        selected_post=FakeBrowser([cached]).discover_owner_topics()[0],
     )
 
     assert preparation.payload.topic_id == "cached-topic"
     browser.discover_owner_topics.assert_not_called()
+
+
+def test_manual_refetch_of_changed_topic_creates_new_snapshot_and_send_session(
+    tmp_path: Path,
+) -> None:
+    app_paths = paths(tmp_path)
+    storage = configured_storage(app_paths)
+    cached = extracted("topic-1")
+    first_post_id = storage.enqueue_manual_post(
+        cached.payload,
+        "topic-1#manual#original",
+        [("records/original.bin", 1080, 1200)],
+    )
+    changed = ExtractedPost(
+        PostPayload.from_dict({**cached.payload.to_dict(), "text": "重新获取后的完整正文"}),
+        (),
+        (),
+    )
+    pipeline = DetectionPipeline(
+        storage,
+        app_paths,
+        FakeBrowser([changed]),
+        FakeRenderer(app_paths.records),
+    )
+
+    preparation = pipeline.prepare_manual_send(
+        "topic-1", selected_post=FakeBrowser([cached]).discover_owner_topics()[0]
+    )
+    changed_post_id = storage.enqueue_manual_post(
+        preparation.payload,
+        preparation.queue_topic_id,
+        [
+            (str(page.encrypted_path), page.width, page.height)
+            for page in preparation.pages
+        ],
+    )
+
+    assert changed_post_id != first_post_id
+    assert storage.get_post_payload(first_post_id).text == cached.payload.text
+    assert storage.get_post_payload(changed_post_id).text == "重新获取后的完整正文"
+    assert (
+        storage.get_post_content_snapshot(first_post_id).snapshot_id
+        != storage.get_post_content_snapshot(changed_post_id).snapshot_id
+    )
 
 
 def test_pdf_post_prepares_original_files_without_rendering_images(tmp_path: Path) -> None:

@@ -3,7 +3,6 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Callable, Protocol
 
-from .models import PostPayload
 from .zsxq_cli import is_skill_permission_error
 
 
@@ -23,7 +22,6 @@ class TopicCandidate:
     scope: TopicScope
     published_at: str
     summary: str
-
 
 @dataclass(frozen=True)
 class TopicFile:

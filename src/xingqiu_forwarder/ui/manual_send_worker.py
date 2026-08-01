@@ -3,9 +3,10 @@ from __future__ import annotations
 from PySide6.QtCore import QThread, Signal
 
 from ..app_context import AppContext
-from ..browser import ExtractedPost, KnowledgePlanetBrowser
+from ..browser import KnowledgePlanetBrowser
 from ..pipeline import DetectionPipeline, ManualPostPreparation
 from ..renderer import PostRenderer
+from ..topic_reader import TopicCandidate
 
 
 class ManualLatestThread(QThread):
@@ -16,7 +17,7 @@ class ManualLatestThread(QThread):
         self,
         context: AppContext,
         topic_id: str | None = None,
-        selected_post: ExtractedPost | None = None,
+        selected_post: TopicCandidate | None = None,
     ) -> None:
         super().__init__()
         self.context = context

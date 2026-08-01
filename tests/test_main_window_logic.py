@@ -22,6 +22,7 @@ from xingqiu_forwarder.target_group_config import (
     read_target_group_folder,
     write_target_group_folder,
 )
+from xingqiu_forwarder.topic_reader import TopicCandidate, TopicScope
 from xingqiu_forwarder.ui.main_window import MainWindow
 from xingqiu_forwarder.ui.browser_workers import UnifiedLoginResult
 from xingqiu_forwarder.zsxq_cli import ZsxqIdentity
@@ -570,18 +571,11 @@ def test_validation_finished_restores_csv_import_availability() -> None:
 
 
 def test_article_title_uses_first_nonempty_line_and_truncates() -> None:
-    post = ExtractedPost(
-        PostPayload(
-            topic_id="topic-1",
-            planet_id="planet-1",
-            planet_name="测试星球",
-            owner_id="owner-1",
-            owner_name="星主",
-            published_at="2026-07-29T12:00:00+08:00",
-            text="\n  " + "标题" * 30 + "\n第二行",
-        ),
-        (),
-        (),
+    post = TopicCandidate(
+        "topic-1",
+        TopicScope("planet-1", "测试星球", "owner-1", "星主"),
+        "2026-07-29T12:00:00+08:00",
+        "\n  " + "标题" * 30 + "\n第二行",
     )
 
     title = MainWindow._article_title(post)
@@ -589,41 +583,15 @@ def test_article_title_uses_first_nonempty_line_and_truncates() -> None:
     assert title == "标题" * 24 + "…"
 
 
-def test_article_title_labels_image_only_post() -> None:
-    post = ExtractedPost(
-        PostPayload(
-            topic_id="topic-1",
-            planet_id="planet-1",
-            planet_name="测试星球",
-            owner_id="owner-1",
-            owner_name="星主",
-            published_at="2026-07-29T12:00:00+08:00",
-            text="",
-        ),
-        ("https://example.com/image.jpg",),
-        (),
+def test_article_title_labels_empty_summary() -> None:
+    post = TopicCandidate(
+        "topic-1",
+        TopicScope("planet-1", "测试星球", "owner-1", "星主"),
+        "2026-07-29T12:00:00+08:00",
+        "",
     )
 
-    assert MainWindow._article_title(post) == "图片帖子"
-
-
-def test_article_title_uses_pdf_filename_when_text_is_empty() -> None:
-    post = ExtractedPost(
-        PostPayload(
-            topic_id="topic-1",
-            planet_id="planet-1",
-            planet_name="测试星球",
-            owner_id="owner-1",
-            owner_name="星主",
-            published_at="2026-07-29T12:00:00+08:00",
-            text="",
-        ),
-        (),
-        (),
-        (SourceFile("file-1", "行业报告.pdf"),),
-    )
-
-    assert MainWindow._article_title(post) == "行业报告.pdf"
+    assert MainWindow._article_title(post) == "无文字摘要"
 
 
 def test_record_summary_uses_first_nonempty_line_without_hover_copy() -> None:

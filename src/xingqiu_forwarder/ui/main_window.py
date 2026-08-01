@@ -38,7 +38,7 @@ from PySide6.QtWidgets import (
 
 from ..app_context import AppContext
 from ..article_cache import OwnerPostsResult, load_owner_posts_cache
-from ..browser import BrowserMembershipRequired, ExtractedPost, KnowledgePlanetBrowser
+from ..browser import BrowserMembershipRequired, KnowledgePlanetBrowser
 from ..diagnostics import export_diagnostics
 from ..models import (
     DeliveryState,
@@ -57,6 +57,7 @@ from ..target_group_config import (
     read_target_group_file,
     write_target_group_folder,
 )
+from ..topic_reader import TopicCandidate
 from ..version import APP_NAME, BUILD_EXPIRES_ON, VERSION
 from .browser_workers import BrowserLoginThread, UnifiedLoginResult, UnifiedLoginThread
 from .manual_send_worker import ManualLatestThread
@@ -81,7 +82,7 @@ class MainWindow(QWidget):
         self.group_validation_thread: GroupValidationThread | None = None
         self.group_import_thread: GroupImportThread | None = None
         self.group_import_outcome = ""
-        self.owner_posts: dict[str, ExtractedPost] = {}
+        self.owner_posts: dict[str, TopicCandidate] = {}
         self.monitor_start_pending = False
         self.manual_send_pending = False
         self.manual_pending_topic_id: str | None = None
@@ -1206,10 +1207,10 @@ class MainWindow(QWidget):
 
     def _display_owner_posts(
         self,
-        posts: list[ExtractedPost],
+        posts: list[TopicCandidate],
         status: str,
     ) -> None:
-        self.owner_posts = {post.payload.topic_id: post for post in posts}
+        self.owner_posts = {post.topic_id: post for post in posts}
         self.article_table.setRowCount(0)
         candidates = {
             str(item["topic_id"]): item
@@ -1218,14 +1219,14 @@ class MainWindow(QWidget):
         for post in posts:
             row = self.article_table.rowCount()
             self.article_table.insertRow(row)
-            published = QTableWidgetItem(self._display_published_at(post.payload.published_at))
-            published.setData(Qt.UserRole, post.payload.topic_id)
-            parsed = DetectionPipeline._parse_published_at(post.payload.published_at)
+            published = QTableWidgetItem(self._display_published_at(post.published_at))
+            published.setData(Qt.UserRole, post.topic_id)
+            parsed = DetectionPipeline._parse_published_at(post.published_at)
             expected = "—" if parsed is None else self._display_datetime(parsed + timedelta(minutes=10))
             route_count = len(
-                self.context.storage.enabled_routes_for_planet(post.payload.planet_id)
+                self.context.storage.enabled_routes_for_planet(post.scope.planet_id)
             )
-            candidate = candidates.get(post.payload.topic_id)
+            candidate = candidates.get(post.topic_id)
             candidate_status = {
                 "waiting": "等待发布满 10 分钟",
                 "retry": "评论抓取重试中",
@@ -1239,11 +1240,11 @@ class MainWindow(QWidget):
                 if candidate_status
                 else self._article_title(post)
             )
-            title.setToolTip(post.payload.text.strip() or "（无文字正文）")
-            planet_item = QTableWidgetItem(post.payload.planet_name)
-            planet_item.setData(Qt.UserRole, post.payload.topic_id)
+            title.setToolTip(post.summary.strip() or "（无文字摘要）")
+            planet_item = QTableWidgetItem(post.scope.planet_name)
+            planet_item.setData(Qt.UserRole, post.topic_id)
             self.article_table.setItem(row, 0, planet_item)
-            self.article_table.setItem(row, 1, QTableWidgetItem(post.payload.owner_name))
+            self.article_table.setItem(row, 1, QTableWidgetItem(post.scope.owner_name))
             self.article_table.setItem(row, 2, published)
             self.article_table.setItem(row, 3, QTableWidgetItem(expected))
             self.article_table.setItem(row, 4, QTableWidgetItem(str(route_count)))
@@ -1278,16 +1279,13 @@ class MainWindow(QWidget):
         self.preview_selected_article_button.setEnabled(has_selection and idle)
 
     @staticmethod
-    def _article_title(post: ExtractedPost) -> str:
+    def _article_title(post: TopicCandidate) -> str:
         first_line = next(
-            (line.strip() for line in post.payload.text.splitlines() if line.strip()),
+            (line.strip() for line in post.summary.splitlines() if line.strip()),
             "",
         )
         if not first_line:
-            if post.pdf_files:
-                first_name = post.pdf_files[0].name
-                return first_name if len(first_name) <= 48 else first_name[:48] + "…"
-            return "图片帖子" if post.image_urls else "无文字正文"
+            return "无文字摘要"
         return first_line if len(first_line) <= 48 else first_line[:48] + "…"
 
     @staticmethod
@@ -1416,7 +1414,7 @@ class MainWindow(QWidget):
         topic_id: str | None = None,
         *,
         preview_only: bool = False,
-        selected_post: ExtractedPost | None = None,
+        selected_post: TopicCandidate | None = None,
     ) -> None:
         if self.manual_latest_thread is not None:
             return

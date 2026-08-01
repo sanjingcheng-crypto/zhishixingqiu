@@ -365,40 +365,21 @@ class KnowledgePlanetBrowser:
 
     def read_topic_snapshot(self, candidate: TopicCandidate) -> TopicSnapshot:
         """Read complete send content through the shared source-selection seam."""
-        def fallback(value: TopicCandidate) -> ExtractedPost:
-            return ExtractedPost(
-                PostPayload(
-                    topic_id=value.topic_id,
-                    planet_id=value.scope.planet_id,
-                    planet_name=value.scope.planet_name,
-                    owner_id=value.scope.owner_id,
-                    owner_name=value.scope.owner_name,
-                    published_at=value.published_at,
-                    text=value.summary,
-                    source_url=TOPIC_URL.format(
-                        group_id=value.scope.planet_id,
-                        topic_id=value.topic_id,
-                    ),
-                ),
-                (),
-                (),
-            )
-
         cli_adapter = (
             None
             if self.cli is None
             else CliTopicAdapter(
                 self.cli,
-                lambda value: self._fetch_post_snapshot_from_cli(fallback(value)),
+                self._fetch_post_snapshot_from_cli,
             )
         )
         web_adapter = WebTopicAdapter(
             self._fetch_owner_posts_from_web,
-            lambda value: self._fetch_post_snapshot_from_web(fallback(value)),
+            self._fetch_post_snapshot_from_web,
         )
         return TopicReader(cli=cli_adapter, web=web_adapter).read_snapshot(candidate)
 
-    def _fetch_post_snapshot_from_web(self, post: ExtractedPost) -> ExtractedPost:
+    def _fetch_post_snapshot_from_web(self, candidate: TopicCandidate) -> ExtractedPost:
         self.configure_browser_runtime()
         from playwright.sync_api import sync_playwright
 
@@ -412,7 +393,7 @@ class KnowledgePlanetBrowser:
             )
             try:
                 page = context.pages[0] if context.pages else context.new_page()
-                page.goto(post.payload.source_url, wait_until="domcontentloaded")
+                page.goto(self._topic_url(candidate), wait_until="domcontentloaded")
                 try:
                     page.locator("app-topic").first.wait_for(state="attached", timeout=20_000)
                 except Exception as error:
@@ -423,39 +404,39 @@ class KnowledgePlanetBrowser:
                     if not self._looks_like_topic_detail_page(
                         page.url,
                         visible_text,
-                        post,
+                        candidate,
                     ):
                         raise self._group_access_error(page) from error
                 self._expand_all_comments(page)
-                return self.extract_post_snapshot_from_html(page.content(), post)
+                return self.extract_post_snapshot_from_html(page.content(), candidate)
             finally:
                 context.close()
 
-    def _fetch_post_snapshot_from_cli(self, fallback: ExtractedPost) -> ExtractedPost:
-        topic = self.cli.topic_info(fallback.payload.topic_id)
-        topic.setdefault("topic_id", fallback.payload.topic_id)
+    def _fetch_post_snapshot_from_cli(self, candidate: TopicCandidate) -> ExtractedPost:
+        topic = self.cli.topic_info(candidate.topic_id)
+        topic.setdefault("topic_id", candidate.topic_id)
         topic.setdefault(
             "owner",
             {
-                "user_id": fallback.payload.owner_id,
-                "name": fallback.payload.owner_name,
+                "user_id": candidate.scope.owner_id,
+                "name": candidate.scope.owner_name,
             },
         )
         if not (topic.get("content") or topic.get("text") or topic.get("title")):
-            topic["content"] = fallback.payload.text
+            raise BrowserExtractionError("知识星球主题详情缺少完整正文")
         converted = self._normalize_cli_snapshot_topics(
             [topic],
-            group_id=fallback.payload.planet_id,
-            group_name=fallback.payload.planet_name,
-            owner_id=fallback.payload.owner_id,
-            owner_name=fallback.payload.owner_name,
+            group_id=candidate.scope.planet_id,
+            group_name=candidate.scope.planet_name,
+            owner_id=candidate.scope.owner_id,
+            owner_name=candidate.scope.owner_name,
             limit=1,
         )
         if not converted:
             raise BrowserExtractionError("知识星球主题详情无法识别")
         latest = converted[0]
         comments = self._comments_from_cli(
-            self.cli.topic_comments(fallback.payload.topic_id)
+            self.cli.topic_comments(candidate.topic_id)
         )
         comment_images = [
             url
@@ -479,7 +460,7 @@ class KnowledgePlanetBrowser:
     def _looks_like_topic_detail_page(
         url: str,
         visible_text: str,
-        fallback: ExtractedPost,
+        candidate: TopicCandidate,
     ) -> bool:
         if "/topic/" not in urlparse(url).path.casefold():
             return False
@@ -493,7 +474,7 @@ class KnowledgePlanetBrowser:
             return False
         candidates = [
             line.strip()
-            for line in fallback.payload.text.splitlines()
+            for line in candidate.summary.splitlines()
             if len(line.strip()) >= 6
         ]
         return any(candidate in body for candidate in candidates[:3])
@@ -620,12 +601,14 @@ class KnowledgePlanetBrowser:
     @staticmethod
     def extract_post_snapshot_from_html(
         html: str,
-        fallback: ExtractedPost,
+        candidate: TopicCandidate,
     ) -> ExtractedPost:
         soup = BeautifulSoup(html, "html.parser")
         topic = soup.select_one("app-topic") or soup
         content = topic.select_one(".talk-content-container")
-        body = content.get_text("\n", strip=True) if content else fallback.payload.text
+        body = content.get_text("\n", strip=True) if content else ""
+        if not body:
+            raise BrowserExtractionError("知识星球主题详情缺少完整正文")
         comments: list[PostComment] = []
         comment_images: list[str] = []
         seen: set[str] = set()
@@ -718,18 +701,36 @@ class KnowledgePlanetBrowser:
                     attachments=tuple(attachments),
                 )
             )
-        all_images = list(dict.fromkeys((*fallback.image_urls, *comment_images)))
-        payload = replace(
-            fallback.payload,
+        body_images = [
+            str(image.get("src") or "").strip()
+            for image in content.select("img[src]")
+            if str(image.get("src") or "").strip()
+        ] if content else []
+        all_images = list(dict.fromkeys((*body_images, *comment_images)))
+        payload = PostPayload(
+            topic_id=candidate.topic_id,
+            planet_id=candidate.scope.planet_id,
+            planet_name=candidate.scope.planet_name,
+            owner_id=candidate.scope.owner_id,
+            owner_name=candidate.scope.owner_name,
+            published_at=candidate.published_at,
             text=body,
+            source_url=KnowledgePlanetBrowser._topic_url(candidate),
             source_images=all_images,
             comments=comments,
         )
         return ExtractedPost(
             payload=payload,
             image_urls=tuple(all_images),
-            unsupported_attachments=fallback.unsupported_attachments,
-            pdf_files=fallback.pdf_files,
+            unsupported_attachments=(),
+            pdf_files=(),
+        )
+
+    @staticmethod
+    def _topic_url(candidate: TopicCandidate) -> str:
+        return TOPIC_URL.format(
+            group_id=candidate.scope.planet_id,
+            topic_id=candidate.topic_id,
         )
 
     @staticmethod

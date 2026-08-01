@@ -5,9 +5,9 @@ from datetime import datetime, timedelta, timezone
 from typing import Callable
 
 from .app_context import AppContext
-from .browser import ExtractedPost, KnowledgePlanetBrowser, SourceFile, TOPIC_URL
-from .models import PostPayload
+from .browser import KnowledgePlanetBrowser
 from .pipeline import DetectionPipeline
+from .topic_reader import TopicCandidate, TopicScope
 
 
 ARTICLE_CACHE_LIMIT = 20
@@ -15,44 +15,38 @@ ARTICLE_CACHE_LIMIT = 20
 
 @dataclass(frozen=True)
 class OwnerPostsCache:
-    posts: tuple[ExtractedPost, ...]
+    posts: tuple[TopicCandidate, ...]
     observed_topic_ids: tuple[str, ...]
     checked_at: str
 
 
 @dataclass(frozen=True)
 class OwnerPostsResult:
-    posts: tuple[ExtractedPost, ...]
+    posts: tuple[TopicCandidate, ...]
     status: str
     new_count: int = 0
     had_cache: bool = False
 
 
-def _post_to_dict(post: ExtractedPost) -> dict:
+def _post_to_dict(post: TopicCandidate) -> dict:
     return {
-        "payload": post.payload.to_dict(),
-        "image_urls": list(post.image_urls),
-        "unsupported_attachments": list(post.unsupported_attachments),
-        "pdf_files": [item.to_dict() for item in post.pdf_files],
+        "topic_id": post.topic_id,
+        "scope": post.scope.__dict__,
+        "published_at": post.published_at,
+        "summary": post.summary,
     }
 
 
-def _post_from_dict(value: dict) -> ExtractedPost:
-    return ExtractedPost(
-        payload=PostPayload.from_dict(dict(value["payload"])),
-        image_urls=tuple(str(item) for item in value.get("image_urls", [])),
-        unsupported_attachments=tuple(
-            str(item) for item in value.get("unsupported_attachments", [])
+def _post_from_dict(value: dict) -> TopicCandidate:
+    scope = dict(value["scope"])
+    return TopicCandidate(
+        str(value["topic_id"]),
+        TopicScope(
+            str(scope["planet_id"]), str(scope["planet_name"]),
+            str(scope["owner_id"]), str(scope["owner_name"]),
         ),
-        pdf_files=tuple(
-            SourceFile(
-                str(item.get("file_id", "")),
-                str(item.get("name", "")),
-                int(item.get("size", 0)),
-            )
-            for item in value.get("pdf_files", [])
-            if isinstance(item, dict)
-        ),
+        str(value.get("published_at", "")),
+        str(value.get("summary", "")),
     )
 
 
@@ -80,7 +74,7 @@ def save_owner_posts_cache(
     context: AppContext,
     account_id: str,
     planet_id: str,
-    posts: tuple[ExtractedPost, ...],
+    posts: tuple[TopicCandidate, ...],
     observed_topic_ids: tuple[str, ...],
     checked_at: str,
 ) -> OwnerPostsCache:
@@ -134,10 +128,10 @@ class OwnerPostsService:
         if self._is_fresh(cache.checked_at) and not observed:
             return OwnerPostsResult(cache.posts, "cached", had_cache=True)
 
-        fetched: list[ExtractedPost] | None = None
+        fetched: list[TopicCandidate] | None = None
         if not observed:
             fetched = self._fetch(required)
-            observed = tuple(post.payload.topic_id for post in fetched)
+            observed = tuple(post.topic_id for post in fetched)
         new_ids = tuple(
             topic_id
             for topic_id in observed
@@ -158,7 +152,7 @@ class OwnerPostsService:
         fetched = fetched or self._fetch(required)
         new_id_set = set(new_ids)
         new_posts = [
-            post for post in fetched if post.payload.topic_id in new_id_set
+            post for post in fetched if post.topic_id in new_id_set
         ]
         merged = self._merge(new_posts, list(cache.posts))
         saved = save_owner_posts_cache(
@@ -181,17 +175,10 @@ class OwnerPostsService:
         required: dict[str, str],
         cache: OwnerPostsCache | None,
     ) -> OwnerPostsResult:
-        try:
-            fetched = self._fetch(required)
-        except Exception:
-            if cache is not None and cache.posts:
-                return OwnerPostsResult(
-                    cache.posts, 'cached', new_count=0, had_cache=True,
-                )
-            raise
+        fetched = self._fetch(required)
         recent = tuple(fetched[:ARTICLE_CACHE_LIMIT])
         observed = self._recent_observed(required) or tuple(
-            post.payload.topic_id for post in fetched
+            post.topic_id for post in fetched
         )
         saved = save_owner_posts_cache(
             self.context,
@@ -201,9 +188,9 @@ class OwnerPostsService:
             observed,
             self._now_iso(),
         )
-        previous = {post.payload.topic_id for post in cache.posts} if cache else set()
+        previous = {post.topic_id for post in cache.posts} if cache else set()
         new_count = sum(
-            post.payload.topic_id not in previous for post in saved.posts
+            post.topic_id not in previous for post in saved.posts
         )
         return OwnerPostsResult(
             saved.posts,
@@ -212,29 +199,10 @@ class OwnerPostsService:
             had_cache=cache is not None,
         )
 
-    def _fetch(self, required: dict[str, str]) -> list[ExtractedPost]:
+    def _fetch(self, required: dict[str, str]) -> list[TopicCandidate]:
         candidates = self.browser_factory().discover_owner_topics(**required, limit=30)
-        posts = [
-            ExtractedPost(
-                PostPayload(
-                    topic_id=item.topic_id,
-                    planet_id=item.scope.planet_id,
-                    planet_name=item.scope.planet_name,
-                    owner_id=item.scope.owner_id,
-                    owner_name=item.scope.owner_name,
-                    published_at=item.published_at,
-                    text=item.summary,
-                    source_url=TOPIC_URL.format(
-                        group_id=item.scope.planet_id,
-                        topic_id=item.topic_id,
-                    ),
-                ),
-                (),
-                (),
-            )
-            for item in candidates
-        ]
-        posts.sort(key=DetectionPipeline._latest_sort_key, reverse=True)
+        posts = list(candidates)
+        posts.sort(key=self._latest_sort_key, reverse=True)
         return posts
 
     def _recent_observed(self, required: dict[str, str]) -> tuple[str, ...]:
@@ -273,14 +241,21 @@ class OwnerPostsService:
 
     @staticmethod
     def _merge(
-        new_posts: list[ExtractedPost],
-        cached_posts: list[ExtractedPost],
-    ) -> list[ExtractedPost]:
-        unique: dict[str, ExtractedPost] = {}
+        new_posts: list[TopicCandidate],
+        cached_posts: list[TopicCandidate],
+    ) -> list[TopicCandidate]:
+        unique: dict[str, TopicCandidate] = {}
         for post in (*new_posts, *cached_posts):
-            unique.setdefault(post.payload.topic_id, post)
+            unique.setdefault(post.topic_id, post)
         return sorted(
             unique.values(),
-            key=DetectionPipeline._latest_sort_key,
+            key=OwnerPostsService._latest_sort_key,
             reverse=True,
         )[:ARTICLE_CACHE_LIMIT]
+
+    @staticmethod
+    def _latest_sort_key(post: TopicCandidate) -> tuple[int, datetime, str]:
+        published = DetectionPipeline._parse_published_at(post.published_at)
+        if published is None:
+            return (0, datetime.min.replace(tzinfo=timezone.utc), post.published_at)
+        return (1, published.astimezone(timezone.utc), post.published_at)
