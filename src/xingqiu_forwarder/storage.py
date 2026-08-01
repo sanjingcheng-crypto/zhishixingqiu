@@ -661,6 +661,24 @@ class Storage:
                     ),
                 )
 
+    def commit_monitor_intervals(
+        self, skill_minutes: int, browser_hours: int
+    ) -> None:
+        now = utc_now_iso()
+        with self.transaction() as connection:
+            for key, value in (
+                ("skill_interval", int(skill_minutes)),
+                ("browser_interval", int(browser_hours)),
+            ):
+                connection.execute(
+                    """
+                    INSERT INTO settings(key, value, updated_at) VALUES(?, ?, ?)
+                    ON CONFLICT(key) DO UPDATE
+                    SET value=excluded.value, updated_at=excluded.updated_at
+                    """,
+                    (key, json.dumps(value), now),
+                )
+
     def set_planet_enabled(self, planet_id: str, enabled: bool) -> None:
         with self.transaction() as connection:
             row = connection.execute(

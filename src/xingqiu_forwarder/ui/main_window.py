@@ -57,7 +57,11 @@ from ..target_group_config import (
     read_target_group_file,
     write_target_group_folder,
 )
-from ..monitor_activation import MonitorActivationError, MonitorActivationService
+from ..monitor_activation import (
+    MonitorActivationError,
+    MonitorActivationService,
+    MonitorIntervalService,
+)
 from ..topic_reader import TopicCandidate
 from ..version import APP_NAME, BUILD_EXPIRES_ON, VERSION
 from .browser_workers import BrowserLoginThread, UnifiedLoginResult, UnifiedLoginThread
@@ -2538,10 +2542,13 @@ class MainWindow(QWidget):
         self._sync_default_group_config()
 
     def _save_intervals(self) -> None:
-        self.context.storage.set_setting("skill_interval", self.skill_interval.value())
-        self.context.storage.set_setting("browser_interval", self.browser_interval.value())
-        if self.context.storage.get_setting("monitor_enabled", False):
-            WindowsTaskScheduler().install(self.skill_interval.value(), self.browser_interval.value())
+        try:
+            MonitorIntervalService(
+                self.context.storage, WindowsTaskScheduler()
+            ).update(self.skill_interval.value(), self.browser_interval.value())
+        except MonitorActivationError as error:
+            QMessageBox.critical(self, "检测频率更新失败", str(error))
+            return
         QMessageBox.information(self, "已保存", "新的检测频率已生效。")
 
     def _refresh_records(self) -> None:

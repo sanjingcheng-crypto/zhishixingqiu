@@ -237,6 +237,33 @@ def test_enable_monitor_only_presents_headless_activation_error(monkeypatch) -> 
     window.refresh_all.assert_called_once_with()
 
 
+def test_save_intervals_delegates_atomic_update_to_headless_service(
+    monkeypatch,
+) -> None:
+    service = Mock()
+    service_factory = Mock(return_value=service)
+    scheduler = Mock()
+    monkeypatch.setattr(
+        "xingqiu_forwarder.ui.main_window.MonitorIntervalService",
+        service_factory,
+    )
+    monkeypatch.setattr(
+        "xingqiu_forwarder.ui.main_window.WindowsTaskScheduler",
+        Mock(return_value=scheduler),
+    )
+    monkeypatch.setattr(QMessageBox, "information", Mock())
+    window = SimpleNamespace(
+        context=SimpleNamespace(storage=_Storage()),
+        skill_interval=SimpleNamespace(value=lambda: 5),
+        browser_interval=SimpleNamespace(value=lambda: 2),
+    )
+
+    MainWindow._save_intervals(window)
+
+    service_factory.assert_called_once_with(window.context.storage, scheduler)
+    service.update.assert_called_once_with(5, 2)
+
+
 def test_unverifiable_web_account_is_accepted_from_group_access_without_prompt() -> None:
     storage = _Storage()
     storage.settings.update(

@@ -8,8 +8,10 @@ import pytest
 from xingqiu_forwarder.monitor_activation import (
     MonitorActivationError,
     MonitorActivationService,
+    MonitorIntervalService,
 )
-from xingqiu_forwarder.models import TargetType
+from xingqiu_forwarder.models import TargetType, ValidationStatus
+from xingqiu_forwarder.scheduler import SchedulerSnapshot
 from xingqiu_forwarder.security import PlaintextProtector
 from xingqiu_forwarder.storage import Storage
 from xingqiu_forwarder.topic_reader import TopicCandidate, TopicScope
@@ -19,7 +21,7 @@ def _route(**overrides):
     values = {
         "planet_id": "planet-1",
         "enabled": True,
-        "validation_status": "valid",
+        "validation_status": ValidationStatus.VALID,
         "confirmation_status": "confirmed",
         "duplicate_of_route_id": None,
     }
@@ -63,6 +65,10 @@ class _Storage:
     def commit_monitor_activation(self, baselines):
         self.commits.append(dict(baselines))
         self.settings["monitor_enabled"] = True
+
+    def commit_monitor_intervals(self, skill_minutes, browser_hours):
+        self.settings["skill_interval"] = skill_minutes
+        self.settings["browser_interval"] = browser_hours
 
 
 def _candidate(topic_id: str) -> TopicCandidate:
@@ -156,11 +162,13 @@ def test_commit_failure_removes_installed_scheduler() -> None:
     source = Mock()
     source.discover_owner_topics.return_value = (_candidate("topic-1"),)
     scheduler = Mock()
+    previous = SchedulerSnapshot(())
+    scheduler.install.return_value = previous
 
     with pytest.raises(MonitorActivationError, match="持久化监控状态失败"):
         MonitorActivationService(storage, source, scheduler).activate()
 
-    scheduler.remove.assert_called_once_with()
+    scheduler.restore.assert_called_once_with(previous)
     assert storage.settings["monitor_enabled"] is False
 
 
@@ -219,3 +227,54 @@ def test_service_success_keeps_real_domain_state_consistent(tmp_path) -> None:
     assert planet.enabled is True
     assert planet.baseline_topic_ids == ("topic-1",)
     scheduler.install.assert_called_once_with(2, 1)
+
+
+def test_duplicate_route_is_rejected_without_side_effects() -> None:
+    storage = _Storage()
+    storage.routes = [_route(duplicate_of_route_id="route-old")]
+    scheduler = Mock()
+
+    with pytest.raises(MonitorActivationError, match="重复路线"):
+        MonitorActivationService(storage, Mock(), scheduler).activate()
+
+    scheduler.install.assert_not_called()
+    assert storage.commits == []
+
+
+def test_missing_route_planet_is_rejected_without_side_effects() -> None:
+    storage = _Storage()
+    storage.planets = []
+    scheduler = Mock()
+
+    with pytest.raises(MonitorActivationError, match="不存在"):
+        MonitorActivationService(storage, Mock(), scheduler).activate()
+
+    scheduler.install.assert_not_called()
+    assert storage.commits == []
+
+
+def test_activation_reports_schedule_restore_failure() -> None:
+    storage = _Storage()
+    storage.commit_monitor_activation = Mock(side_effect=RuntimeError("数据库失败"))
+    source = Mock()
+    source.discover_owner_topics.return_value = (_candidate("topic-1"),)
+    scheduler = Mock()
+    scheduler.install.return_value = SchedulerSnapshot(())
+    scheduler.restore.side_effect = RuntimeError("恢复失败")
+
+    with pytest.raises(MonitorActivationError, match="后台计划回滚失败"):
+        MonitorActivationService(storage, source, scheduler).activate()
+
+
+def test_interval_update_rolls_schedule_back_when_storage_commit_fails() -> None:
+    storage = _Storage()
+    storage.settings["monitor_enabled"] = True
+    storage.commit_monitor_intervals = Mock(side_effect=RuntimeError("数据库失败"))
+    scheduler = Mock()
+    previous = SchedulerSnapshot(())
+    scheduler.install.return_value = previous
+
+    with pytest.raises(MonitorActivationError, match="检测频率保存失败"):
+        MonitorIntervalService(storage, scheduler).update(5, 2)
+
+    scheduler.restore.assert_called_once_with(previous)

@@ -3,6 +3,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Protocol
 
+from .models import ForwardRoute, MonitoredPlanet, ValidationStatus
+from .scheduler import SchedulerSnapshot
 from .topic_reader import TopicCandidate
 
 
@@ -20,12 +22,16 @@ class MonitorActivationResult:
 class MonitorStorage(Protocol):
     def get_setting(self, key: str, default: Any = None) -> Any: ...
 
-    def list_forward_routes(self) -> list[Any]: ...
+    def list_forward_routes(self) -> list[ForwardRoute]: ...
 
-    def list_monitored_planets(self) -> list[Any]: ...
+    def list_monitored_planets(self) -> list[MonitoredPlanet]: ...
 
     def commit_monitor_activation(
         self, baselines: dict[str, tuple[str, ...]]
+    ) -> None: ...
+
+    def commit_monitor_intervals(
+        self, skill_minutes: int, browser_hours: int
     ) -> None: ...
 
 
@@ -42,9 +48,11 @@ class TopicSource(Protocol):
 
 
 class TaskScheduler(Protocol):
-    def install(self, skill_minutes: int, browser_hours: int) -> None: ...
+    def install(
+        self, skill_minutes: int, browser_hours: int
+    ) -> SchedulerSnapshot: ...
 
-    def remove(self) -> None: ...
+    def restore(self, snapshot: SchedulerSnapshot) -> None: ...
 
 
 class MonitorActivationService:
@@ -71,8 +79,8 @@ class MonitorActivationService:
             route
             for route in routes
             if route.enabled
-            and self._value(route.validation_status) == "valid"
-            and self._value(route.confirmation_status) == "confirmed"
+            and route.validation_status == ValidationStatus.VALID
+            and route.confirmation_status == "confirmed"
         ]
         if not enabled_routes:
             raise MonitorActivationError(
@@ -121,7 +129,9 @@ class MonitorActivationService:
             self.storage.get_setting("browser_interval", 1) or 1
         )
         try:
-            self.scheduler.install(skill_interval, browser_interval)
+            previous_schedule = self.scheduler.install(
+                skill_interval, browser_interval
+            )
         except Exception as error:
             raise MonitorActivationError(
                 "scheduler_failed", f"后台计划安装失败：{error}"
@@ -132,7 +142,7 @@ class MonitorActivationService:
         except Exception as error:
             rollback_error: Exception | None = None
             try:
-                self.scheduler.remove()
+                self.scheduler.restore(previous_schedule)
             except Exception as remove_error:
                 rollback_error = remove_error
             detail = f"持久化监控状态失败：{error}"
@@ -150,6 +160,36 @@ class MonitorActivationService:
         if skill_user_id != web_user_id:
             raise MonitorActivationError("account_mismatch", "授权账号不一致")
 
-    @staticmethod
-    def _value(value: Any) -> str:
-        return str(getattr(value, "value", value))
+
+class MonitorIntervalService:
+    """Keep persisted intervals and installed schedules in lockstep."""
+
+    def __init__(self, storage: MonitorStorage, scheduler: TaskScheduler) -> None:
+        self.storage = storage
+        self.scheduler = scheduler
+
+    def update(self, skill_minutes: int, browser_hours: int) -> None:
+        previous_schedule: SchedulerSnapshot | None = None
+        if bool(self.storage.get_setting("monitor_enabled", False)):
+            try:
+                previous_schedule = self.scheduler.install(
+                    skill_minutes, browser_hours
+                )
+            except Exception as error:
+                raise MonitorActivationError(
+                    "scheduler_failed", f"后台计划更新失败：{error}"
+                ) from error
+        try:
+            self.storage.commit_monitor_intervals(skill_minutes, browser_hours)
+        except Exception as error:
+            if previous_schedule is not None:
+                try:
+                    self.scheduler.restore(previous_schedule)
+                except Exception as restore_error:
+                    raise MonitorActivationError(
+                        "rollback_failed",
+                        f"检测频率保存失败：{error}；后台计划回滚失败：{restore_error}",
+                    ) from error
+            raise MonitorActivationError(
+                "commit_failed", f"检测频率保存失败：{error}"
+            ) from error

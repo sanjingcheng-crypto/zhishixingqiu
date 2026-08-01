@@ -1,10 +1,15 @@
 from __future__ import annotations
 
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
-from xingqiu_forwarder.scheduler import WindowsTaskScheduler
+from xingqiu_forwarder.scheduler import (
+    ScheduledTaskState,
+    SchedulerSnapshot,
+    WindowsTaskScheduler,
+)
 
 
 def test_scheduler_builds_one_shot_worker_definitions() -> None:
@@ -40,6 +45,14 @@ def test_scheduler_prefix_can_be_isolated_for_lifecycle_tests(monkeypatch) -> No
 
 def test_scheduler_install_removes_partial_tasks_when_creation_fails() -> None:
     scheduler = WindowsTaskScheduler(Path(r"C:\app.exe"))
+    previous = SchedulerSnapshot(
+        (
+            ScheduledTaskState(r"XingqiuForwarder\SkillCheck", "old-skill"),
+            ScheduledTaskState(r"XingqiuForwarder\BrowserFallback", None),
+        )
+    )
+    scheduler.capture = lambda: previous
+    scheduler.restore = Mock()
     calls: list[tuple[str, ...]] = []
 
     def run(*arguments: str, allow_missing: bool = False) -> None:
@@ -52,8 +65,29 @@ def test_scheduler_install_removes_partial_tasks_when_creation_fails() -> None:
     with pytest.raises(RuntimeError, match="second task failed"):
         scheduler.install(2, 1)
 
-    deleted = [arguments[2] for arguments in calls if arguments[0] == "/Delete"]
-    assert deleted == [
-        r"XingqiuForwarder\SkillCheck",
+    scheduler.restore.assert_called_once_with(previous)
+
+
+def test_scheduler_restore_reinstates_existing_task_and_removes_new_task() -> None:
+    scheduler = WindowsTaskScheduler(Path(r"C:\app.exe"))
+    scheduler._restore_xml = Mock()
+    scheduler._run = Mock()
+    snapshot = SchedulerSnapshot(
+        (
+            ScheduledTaskState(r"XingqiuForwarder\SkillCheck", "old-xml"),
+            ScheduledTaskState(r"XingqiuForwarder\BrowserFallback", None),
+        )
+    )
+
+    scheduler.restore(snapshot)
+
+    scheduler._restore_xml.assert_called_once_with(
+        r"XingqiuForwarder\SkillCheck", "old-xml"
+    )
+    scheduler._run.assert_called_once_with(
+        "/Delete",
+        "/TN",
         r"XingqiuForwarder\BrowserFallback",
-    ]
+        "/F",
+        allow_missing=True,
+    )
