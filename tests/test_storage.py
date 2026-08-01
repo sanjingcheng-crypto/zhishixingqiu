@@ -56,6 +56,34 @@ def test_queued_post_keeps_its_original_snapshot_after_topic_changes(tmp_path: P
     assert storage.get_post_payload(post_id).text == original.text
 
 
+def test_changed_topic_can_create_a_new_snapshot_and_send_session(tmp_path: Path) -> None:
+    storage = make_storage(tmp_path)
+    storage.add_target_group("群一")
+    original = make_payload()
+    first_snapshot = storage.save_content_snapshot(original)
+    first_post = storage.enqueue_content_snapshot(
+        first_snapshot.snapshot_id,
+        [("records/first.bin", 1080, 1200)],
+        queue_topic_id="topic-1#snapshot#first",
+        force_resend=True,
+    )
+    changed_snapshot = storage.save_content_snapshot(
+        replace(original, text="重新获取后的完整正文")
+    )
+    changed_post = storage.enqueue_content_snapshot(
+        changed_snapshot.snapshot_id,
+        [("records/changed.bin", 1080, 1200)],
+        queue_topic_id="topic-1#snapshot#changed",
+        force_resend=True,
+    )
+
+    assert changed_post != first_post
+    assert storage.get_post_content_snapshot(first_post).snapshot_id == first_snapshot.snapshot_id
+    assert storage.get_post_content_snapshot(changed_post).snapshot_id == changed_snapshot.snapshot_id
+    assert storage.get_post_payload(first_post).text == original.text
+    assert storage.get_post_payload(changed_post).text == "重新获取后的完整正文"
+
+
 def test_target_groups_are_unique_ordered_and_limited(tmp_path: Path) -> None:
     storage = make_storage(tmp_path)
     first = storage.add_target_group("群一")

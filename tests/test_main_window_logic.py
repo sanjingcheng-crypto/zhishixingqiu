@@ -186,20 +186,28 @@ def test_enable_monitor_initializes_owner_topic_baseline_before_scheduling(
         }
     )
     zsxq = Mock()
-    zsxq.owner_topic_ids.return_value = ["newest-topic", "old-topic"]
+    browser = Mock()
+    browser.discover_owner_topics.return_value = [
+        SimpleNamespace(topic_id="newest-topic"),
+        SimpleNamespace(topic_id="old-topic"),
+    ]
+    browser_factory = Mock(return_value=browser)
     scheduler = Mock()
     monkeypatch.setattr(
         "xingqiu_forwarder.ui.main_window.WindowsTaskScheduler",
         Mock(return_value=scheduler),
     )
+    monkeypatch.setattr(
+        "xingqiu_forwarder.ui.main_window.KnowledgePlanetBrowser", browser_factory
+    )
     window = SimpleNamespace(
-        context=SimpleNamespace(storage=storage, zsxq=zsxq),
+        context=SimpleNamespace(storage=storage, zsxq=zsxq, paths=Path("data")),
         refresh_all=Mock(),
     )
 
     MainWindow._enable_monitor(window)
 
-    zsxq.owner_topic_ids.assert_called_once_with("group-1", "owner-1")
+    browser.discover_owner_topics.assert_called_once()
     assert storage.settings["owner_topic_baseline"] == [
         "newest-topic",
         "old-topic",
@@ -232,7 +240,7 @@ def test_enable_monitor_uses_web_fallback_when_cli_skill_is_disabled(monkeypatch
     )
     scheduler = Mock()
     browser = Mock()
-    browser.fetch_owner_topic_ids.return_value = ["web-topic"]
+    browser.discover_owner_topics.return_value = [SimpleNamespace(topic_id="web-topic")]
     browser_factory = Mock(return_value=browser)
     monkeypatch.setattr(
         "xingqiu_forwarder.ui.main_window.KnowledgePlanetBrowser",
@@ -253,8 +261,8 @@ def test_enable_monitor_uses_web_fallback_when_cli_skill_is_disabled(monkeypatch
 
     MainWindow._enable_monitor(window)
 
-    browser_factory.assert_called_once_with(window.context.paths)
-    browser.fetch_owner_topic_ids.assert_called_once_with(
+    browser_factory.assert_called_once_with(window.context.paths, cli=zsxq)
+    browser.discover_owner_topics.assert_called_once_with(
         group_id="group-1",
         group_name=storage.settings["planet_name"],
         owner_id="owner-1",
@@ -273,7 +281,8 @@ def test_enable_monitor_stays_paused_when_topic_baseline_cannot_be_read(
     storage = _Storage()
     storage.settings["owner_topic_baseline"] = None
     zsxq = Mock()
-    zsxq.owner_topic_ids.side_effect = RuntimeError("网络暂不可用")
+    browser = Mock()
+    browser.discover_owner_topics.side_effect = RuntimeError("网络暂不可用")
     critical = Mock()
     scheduler = Mock()
     monkeypatch.setattr(QMessageBox, "critical", critical)
@@ -281,8 +290,12 @@ def test_enable_monitor_stays_paused_when_topic_baseline_cannot_be_read(
         "xingqiu_forwarder.ui.main_window.WindowsTaskScheduler",
         Mock(return_value=scheduler),
     )
+    monkeypatch.setattr(
+        "xingqiu_forwarder.ui.main_window.KnowledgePlanetBrowser",
+        Mock(return_value=browser),
+    )
     window = SimpleNamespace(
-        context=SimpleNamespace(storage=storage, zsxq=zsxq),
+        context=SimpleNamespace(storage=storage, zsxq=zsxq, paths=Path("data")),
         refresh_all=Mock(),
     )
 

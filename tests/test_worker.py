@@ -21,10 +21,14 @@ class FakeCli:
     def __init__(self, observed: list[str]) -> None:
         self.observed = observed
 
-    def owner_topic_ids(self, group_id: str, owner_id: str) -> list[str]:
+    def owner_topics(self, group_id: str, owner_id: str, *, limit: int) -> list[dict]:
         assert group_id == "group-1"
         assert owner_id == "owner-1"
-        return self.observed
+        assert limit == 30
+        return [
+            {"topic_id": topic_id, "owner": {"user_id": owner_id}}
+            for topic_id in self.observed
+        ]
 
 
 def prepare_worker(monkeypatch, storage: FakeStorage, observed: list[str]) -> None:

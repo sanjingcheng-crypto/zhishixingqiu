@@ -68,12 +68,12 @@ class FakeBrowser:
     def fetch_owner_posts(self, **_kwargs):
         raise AssertionError("v2 discovery must use TopicReader candidates")
 
-    def fetch_post_snapshot(self, value: ExtractedPost) -> ExtractedPost:
-        self.snapshot_calls.append(value.payload.topic_id)
-        if value.payload.topic_id in self.failing:
+    def read_topic_snapshot(self, value: TopicCandidate) -> ExtractedPost:
+        self.snapshot_calls.append(value.topic_id)
+        if value.topic_id in self.failing:
             raise RuntimeError("评论未完整加载")
         full = next(
-            item for item in self.posts if item.payload.topic_id == value.payload.topic_id
+            item for item in self.posts if item.payload.topic_id == value.topic_id
         )
         payload = PostPayload.from_dict(full.payload.to_dict())
         payload.comments.append(

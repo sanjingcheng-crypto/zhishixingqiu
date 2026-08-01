@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 from playwright.sync_api import sync_playwright
@@ -15,6 +16,7 @@ from xingqiu_forwarder.browser import (
     KnowledgePlanetBrowser,
     SourceFile,
 )
+from xingqiu_forwarder.topic_reader import TopicCandidate, TopicScope
 
 
 HTML = """
@@ -109,8 +111,8 @@ def test_extracts_topic_id_from_page_api_metadata_when_dom_has_no_id() -> None:
 
 
 def test_official_cli_topics_do_not_depend_on_webpage_topic_dom() -> None:
-    posts = KnowledgePlanetBrowser.extract_recent_owner_posts_from_cli(
-        [
+    cli = Mock()
+    cli.topic_info.return_value = (
             {
                 "topic_id": "topic-1",
                 "type": "talk",
@@ -122,18 +124,17 @@ def test_official_cli_topics_do_not_depend_on_webpage_topic_dom() -> None:
                 "files": [
                     {"file_id": "file-1", "name": "报告.pdf", "size": 123}
                 ],
-            },
-            {
-                "topic_id": "other-owner",
-                "type": "talk",
-                "owner": {"user_id": "owner-2", "name": "其他人"},
-            },
-        ],
-        group_id="group-1",
-        group_name="测试星球",
-        owner_id="owner-1",
-        owner_name="星主",
+            }
     )
+    cli.topic_comments.return_value = []
+    browser = KnowledgePlanetBrowser.__new__(KnowledgePlanetBrowser)
+    browser.cli = cli
+    posts = [browser.read_topic_snapshot(TopicCandidate(
+        "topic-1",
+        TopicScope("group-1", "测试星球", "owner-1", "星主"),
+        "2026-07-30T10:32:43.570+0800",
+        "列表摘要",
+    ))]
 
     assert [post.payload.topic_id for post in posts] == ["topic-1"]
     assert posts[0].payload.text == "标题\n\n正文 https://example.com/source"

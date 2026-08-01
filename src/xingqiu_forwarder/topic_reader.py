@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Callable, Protocol
 
+from .models import PostPayload
 from .zsxq_cli import is_skill_permission_error
 
 
@@ -24,13 +25,38 @@ class TopicCandidate:
     summary: str
 
 
+@dataclass(frozen=True)
+class TopicFile:
+    file_id: str
+    name: str
+    size: int = 0
+
+    def to_dict(self) -> dict[str, str | int]:
+        return {"file_id": self.file_id, "name": self.name, "size": self.size}
+
+
+@dataclass(frozen=True)
+class TopicSnapshot:
+    payload: PostPayload
+    image_urls: tuple[str, ...]
+    unsupported_attachments: tuple[str, ...]
+    pdf_files: tuple[TopicFile, ...] = ()
+
+
 class TopicAdapter(Protocol):
     def discover(self, scope: TopicScope, *, limit: int) -> tuple[TopicCandidate, ...]: ...
 
+    def read_snapshot(self, candidate: TopicCandidate) -> TopicSnapshot: ...
+
 
 class CliTopicAdapter:
-    def __init__(self, cli: Any) -> None:
+    def __init__(
+        self,
+        cli: Any,
+        read_snapshot: Callable[[TopicCandidate], TopicSnapshot] | None = None,
+    ) -> None:
         self._cli = cli
+        self._read_snapshot = read_snapshot
 
     def discover(self, scope: TopicScope, *, limit: int) -> tuple[TopicCandidate, ...]:
         values = self._cli.owner_topics(scope.planet_id, scope.owner_id, limit=limit)
@@ -60,10 +86,20 @@ class CliTopicAdapter:
                 break
         return tuple(candidates)
 
+    def read_snapshot(self, candidate: TopicCandidate) -> TopicSnapshot:
+        if self._read_snapshot is None:
+            raise NotImplementedError("CLI snapshot reader is not configured")
+        return self._read_snapshot(candidate)
+
 
 class WebTopicAdapter:
-    def __init__(self, fetch_owner_posts: Callable[..., list[Any]]) -> None:
+    def __init__(
+        self,
+        fetch_owner_posts: Callable[..., list[Any]],
+        read_snapshot: Callable[[TopicCandidate], TopicSnapshot] | None = None,
+    ) -> None:
         self._fetch_owner_posts = fetch_owner_posts
+        self._read_snapshot = read_snapshot
 
     def discover(self, scope: TopicScope, *, limit: int) -> tuple[TopicCandidate, ...]:
         posts = self._fetch_owner_posts(
@@ -83,6 +119,11 @@ class WebTopicAdapter:
             for post in posts[:limit]
         )
 
+    def read_snapshot(self, candidate: TopicCandidate) -> TopicSnapshot:
+        if self._read_snapshot is None:
+            raise NotImplementedError("Web snapshot reader is not configured")
+        return self._read_snapshot(candidate)
+
 
 class TopicReader:
     """Select a topic source while keeping source policy out of callers."""
@@ -100,3 +141,13 @@ class TopicReader:
             if not is_skill_permission_error(error):
                 raise
             return self._web.discover(scope, limit=limit)
+
+    def read_snapshot(self, candidate: TopicCandidate) -> TopicSnapshot:
+        if self._cli is None:
+            return self._web.read_snapshot(candidate)
+        try:
+            return self._cli.read_snapshot(candidate)
+        except Exception as error:
+            if not is_skill_permission_error(error):
+                raise
+            return self._web.read_snapshot(candidate)

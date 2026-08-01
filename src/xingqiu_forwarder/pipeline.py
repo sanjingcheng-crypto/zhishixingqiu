@@ -7,12 +7,13 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Protocol, Sequence
 
-from .browser import ExtractedPost
+from .browser import ExtractedPost, TOPIC_URL
 from .models import PostPayload
 from .paths import AppPaths
 from .renderer import PostRenderer, RenderLimitError, RenderedPage
 from .security import EncryptedFileVault
 from .storage import Storage
+from .topic_reader import TopicCandidate, TopicScope
 
 
 @dataclass(frozen=True)
@@ -40,14 +41,16 @@ class PreparedFile:
 
 
 class BrowserGateway(Protocol):
-    def fetch_owner_posts(
+    def discover_owner_topics(
         self,
         group_id: str,
         group_name: str,
         owner_id: str,
         owner_name: str,
         limit: int = 30,
-    ) -> list[ExtractedPost]: ...
+    ) -> tuple[TopicCandidate, ...]: ...
+
+    def read_topic_snapshot(self, candidate: TopicCandidate) -> ExtractedPost: ...
 
     def download_posts_images(
         self,
@@ -89,7 +92,7 @@ class DetectionPipeline:
         if not all((group_id, group_name, owner_id, owner_name)):
             return PipelineResult("not_configured", detail="知识星球和星主尚未配置")
 
-        posts = self.browser.fetch_owner_posts(
+        posts = self._discover_posts(
             group_id=group_id,
             group_name=group_name,
             owner_id=owner_id,
@@ -138,6 +141,7 @@ class DetectionPipeline:
                 detail="待补查新帖超过 20 篇，已暂停自动发送",
             )
 
+        eligible = [self.browser.read_topic_snapshot(self._candidate(post)) for post in eligible]
         downloadable = [
             post
             for post in eligible
@@ -248,7 +252,7 @@ class DetectionPipeline:
                 raise ValueError("所选文章与缓存内容不一致，请刷新文章列表")
             selected = selected_post
         else:
-            posts = self.browser.fetch_owner_posts(
+            posts = self._discover_posts(
                 group_id=group_id,
                 group_name=group_name,
                 owner_id=owner_id,
@@ -270,12 +274,10 @@ class DetectionPipeline:
             labels = "、".join(selected.unsupported_attachments)
             raise ValueError(f"所选原帖包含暂不支持的附件：{labels}")
 
-        snapshot_fetch = getattr(self.browser, "fetch_post_snapshot", None)
-        if callable(snapshot_fetch):
-            selected = snapshot_fetch(selected)
+        selected = self.browser.read_topic_snapshot(self._candidate(selected))
 
         queue_topic_id = f"{selected.payload.topic_id}#manual#{uuid.uuid4().hex}"
-        if selected.pdf_files and not callable(snapshot_fetch):
+        if selected.pdf_files and not selected.image_urls:
             pdf_root = self.paths.temporary / "manual-source-pdfs"
             try:
                 pdf_map = self.browser.download_posts_pdfs([selected], pdf_root)
@@ -310,6 +312,57 @@ class DetectionPipeline:
             self._clear_source_images(image_root)
             self._clear_source_images(pdf_root)
         return ManualPostPreparation(selected.payload, queue_topic_id, pages, files)
+
+    def _discover_posts(
+        self,
+        *,
+        group_id: str,
+        group_name: str,
+        owner_id: str,
+        owner_name: str,
+        limit: int,
+    ) -> list[ExtractedPost]:
+        candidates = self.browser.discover_owner_topics(
+            group_id=group_id,
+            group_name=group_name,
+            owner_id=owner_id,
+            owner_name=owner_name,
+            limit=limit,
+        )
+        return [
+            ExtractedPost(
+                PostPayload(
+                    item.topic_id,
+                    item.scope.planet_id,
+                    item.scope.planet_name,
+                    item.scope.owner_id,
+                    item.scope.owner_name,
+                    item.published_at,
+                    item.summary,
+                    source_url=TOPIC_URL.format(
+                        group_id=item.scope.planet_id, topic_id=item.topic_id
+                    ),
+                ),
+                (),
+                (),
+            )
+            for item in candidates
+        ]
+
+    @staticmethod
+    def _candidate(post: ExtractedPost) -> TopicCandidate:
+        payload = post.payload
+        return TopicCandidate(
+            payload.topic_id,
+            TopicScope(
+                payload.planet_id,
+                payload.planet_name,
+                payload.owner_id,
+                payload.owner_name,
+            ),
+            payload.published_at,
+            payload.text,
+        )
 
     def _store_pdf_files(
         self,

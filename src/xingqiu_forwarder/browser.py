@@ -16,11 +16,12 @@ from .paths import AppPaths, installation_root
 from .topic_reader import (
     CliTopicAdapter,
     TopicCandidate,
+    TopicFile,
     TopicReader,
+    TopicSnapshot,
     TopicScope,
     WebTopicAdapter,
 )
-from .zsxq_cli import is_skill_permission_error
 
 
 GROUP_URL = "https://wx.zsxq.com/group/{group_id}"
@@ -52,22 +53,8 @@ class WebIdentity:
     name: str
 
 
-@dataclass(frozen=True)
-class SourceFile:
-    file_id: str
-    name: str
-    size: int = 0
-
-    def to_dict(self) -> dict[str, str | int]:
-        return {"file_id": self.file_id, "name": self.name, "size": self.size}
-
-
-@dataclass(frozen=True)
-class ExtractedPost:
-    payload: PostPayload
-    image_urls: tuple[str, ...]
-    unsupported_attachments: tuple[str, ...]
-    pdf_files: tuple[SourceFile, ...] = ()
+SourceFile = TopicFile
+ExtractedPost = TopicSnapshot
 
 
 T = TypeVar("T")
@@ -213,43 +200,6 @@ class KnowledgePlanetBrowser:
             finally:
                 context.close()
 
-    def fetch_owner_posts(
-        self,
-        group_id: str,
-        group_name: str,
-        owner_id: str,
-        owner_name: str,
-        limit: int = 30,
-    ) -> list[ExtractedPost]:
-        if self.cli is not None:
-            try:
-                topics = self.cli.owner_topics(group_id, owner_id, limit=limit)
-            except Exception as error:
-                if not is_skill_permission_error(error):
-                    raise
-                return self._fetch_owner_posts_from_web(
-                    group_id=group_id,
-                    group_name=group_name,
-                    owner_id=owner_id,
-                    owner_name=owner_name,
-                    limit=limit,
-                )
-            return self.extract_recent_owner_posts_from_cli(
-                topics,
-                group_id=group_id,
-                group_name=group_name,
-                owner_id=owner_id,
-                owner_name=owner_name,
-                limit=limit,
-            )
-        return self._fetch_owner_posts_from_web(
-            group_id=group_id,
-            group_name=group_name,
-            owner_id=owner_id,
-            owner_name=owner_name,
-            limit=limit,
-        )
-
     def discover_owner_topics(
         self,
         group_id: str,
@@ -265,37 +215,6 @@ class KnowledgePlanetBrowser:
             web=WebTopicAdapter(self._fetch_owner_posts_from_web),
         )
         return reader.discover(scope, limit=limit)
-
-    def fetch_owner_topic_ids(
-        self,
-        group_id: str,
-        group_name: str,
-        owner_id: str,
-        owner_name: str,
-        limit: int = 30,
-    ) -> list[str]:
-        """Read an owner's topic ids, falling back to the signed-in web session."""
-        if self.cli is not None:
-            try:
-                values = self.cli.owner_topic_ids(group_id, owner_id)
-                return list(dict.fromkeys(str(value) for value in values if str(value)))
-            except Exception as error:
-                if not is_skill_permission_error(error):
-                    raise
-        posts = self._fetch_owner_posts_from_web(
-            group_id=group_id,
-            group_name=group_name,
-            owner_id=owner_id,
-            owner_name=owner_name,
-            limit=limit,
-        )
-        return list(
-            dict.fromkeys(
-                str(post.payload.topic_id)
-                for post in posts
-                if str(post.payload.topic_id)
-            )
-        )
 
     def _fetch_owner_posts_from_web(
         self,
@@ -350,7 +269,7 @@ class KnowledgePlanetBrowser:
                 context.close()
 
     @staticmethod
-    def extract_recent_owner_posts_from_cli(
+    def _normalize_cli_snapshot_topics(
         topics: Sequence[dict[str, Any]],
         *,
         group_id: str,
@@ -444,16 +363,40 @@ class KnowledgePlanetBrowser:
                     return nested
         return ""
 
-    def fetch_post_snapshot(self, post: ExtractedPost) -> ExtractedPost:
-        """Fetch the article again at send time and include the complete visible comment tree."""
-        if self.cli is not None:
-            try:
-                return self._fetch_post_snapshot_from_cli(post)
-            except Exception as error:
-                if not is_skill_permission_error(error):
-                    raise
-                return self._fetch_post_snapshot_from_web(post)
-        return self._fetch_post_snapshot_from_web(post)
+    def read_topic_snapshot(self, candidate: TopicCandidate) -> TopicSnapshot:
+        """Read complete send content through the shared source-selection seam."""
+        def fallback(value: TopicCandidate) -> ExtractedPost:
+            return ExtractedPost(
+                PostPayload(
+                    topic_id=value.topic_id,
+                    planet_id=value.scope.planet_id,
+                    planet_name=value.scope.planet_name,
+                    owner_id=value.scope.owner_id,
+                    owner_name=value.scope.owner_name,
+                    published_at=value.published_at,
+                    text=value.summary,
+                    source_url=TOPIC_URL.format(
+                        group_id=value.scope.planet_id,
+                        topic_id=value.topic_id,
+                    ),
+                ),
+                (),
+                (),
+            )
+
+        cli_adapter = (
+            None
+            if self.cli is None
+            else CliTopicAdapter(
+                self.cli,
+                lambda value: self._fetch_post_snapshot_from_cli(fallback(value)),
+            )
+        )
+        web_adapter = WebTopicAdapter(
+            self._fetch_owner_posts_from_web,
+            lambda value: self._fetch_post_snapshot_from_web(fallback(value)),
+        )
+        return TopicReader(cli=cli_adapter, web=web_adapter).read_snapshot(candidate)
 
     def _fetch_post_snapshot_from_web(self, post: ExtractedPost) -> ExtractedPost:
         self.configure_browser_runtime()
@@ -500,7 +443,7 @@ class KnowledgePlanetBrowser:
         )
         if not (topic.get("content") or topic.get("text") or topic.get("title")):
             topic["content"] = fallback.payload.text
-        converted = self.extract_recent_owner_posts_from_cli(
+        converted = self._normalize_cli_snapshot_topics(
             [topic],
             group_id=fallback.payload.planet_id,
             group_name=fallback.payload.planet_name,

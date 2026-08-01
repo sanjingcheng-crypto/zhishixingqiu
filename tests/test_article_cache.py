@@ -17,6 +17,7 @@ from xingqiu_forwarder.browser import ExtractedPost
 from xingqiu_forwarder.models import PostPayload
 from xingqiu_forwarder.security import PlaintextProtector
 from xingqiu_forwarder.storage import Storage
+from xingqiu_forwarder.topic_reader import TopicCandidate, TopicScope
 
 
 NOW = datetime(2026, 7, 30, 4, 0, tzinfo=timezone.utc)
@@ -45,6 +46,23 @@ def _post(topic_id: str, minute: int = 0) -> ExtractedPost:
         ),
         (),
         (),
+    )
+
+
+def _candidates(posts) -> tuple[TopicCandidate, ...]:
+    return tuple(
+        TopicCandidate(
+            post.payload.topic_id,
+            TopicScope(
+                post.payload.planet_id,
+                post.payload.planet_name,
+                post.payload.owner_id,
+                post.payload.owner_name,
+            ),
+            post.payload.published_at,
+            post.payload.text,
+        )
+        for post in posts
     )
 
 
@@ -126,14 +144,14 @@ def test_fresh_cache_avoids_both_lightweight_and_browser_requests(tmp_path) -> N
 
     assert result.status == "cached"
     context.zsxq.owner_topic_ids.assert_not_called()
-    browser.fetch_owner_posts.assert_not_called()
+    browser.discover_owner_topics.assert_not_called()
 
 
 def test_stale_unchanged_cache_only_runs_lightweight_check(tmp_path) -> None:
     context = _context(tmp_path)
     _save_cache(context, [_post("topic-1")], checked_at=NOW - timedelta(minutes=3))
-    context.zsxq.owner_topic_ids.return_value = ["topic-1"]
     browser = Mock()
+    browser.discover_owner_topics.return_value = _candidates([_post("topic-1")])
 
     result = OwnerPostsService(
         context,
@@ -142,8 +160,8 @@ def test_stale_unchanged_cache_only_runs_lightweight_check(tmp_path) -> None:
     ).load()
 
     assert result.status == "unchanged"
-    context.zsxq.owner_topic_ids.assert_called_once_with("group-1", "owner-1")
-    browser.fetch_owner_posts.assert_not_called()
+    context.zsxq.owner_topic_ids.assert_not_called()
+    browser.discover_owner_topics.assert_called_once()
 
 
 def test_recent_monitor_result_is_reused_without_duplicate_cli_request(tmp_path) -> None:
@@ -174,14 +192,13 @@ def test_recent_monitor_result_is_reused_without_duplicate_cli_request(tmp_path)
 
     assert result.status == "unchanged"
     context.zsxq.owner_topic_ids.assert_not_called()
-    browser.fetch_owner_posts.assert_not_called()
+    browser.discover_owner_topics.assert_not_called()
 
 
 def test_first_load_builds_cache_with_one_full_browser_fetch(tmp_path) -> None:
     context = _context(tmp_path)
-    context.zsxq.owner_topic_ids.return_value = ["topic-1"]
     browser = Mock()
-    browser.fetch_owner_posts.return_value = [_post("topic-1")]
+    browser.discover_owner_topics.return_value = _candidates([_post("topic-1")])
 
     result = OwnerPostsService(
         context,
@@ -191,7 +208,7 @@ def test_first_load_builds_cache_with_one_full_browser_fetch(tmp_path) -> None:
 
     assert result.status == "full"
     assert result.had_cache is False
-    browser.fetch_owner_posts.assert_called_once()
+    browser.discover_owner_topics.assert_called_once()
     cache = load_owner_posts_cache(context, "account-1", "group-1")
     assert cache is not None
     assert [post.payload.topic_id for post in cache.posts] == ["topic-1"]
@@ -232,11 +249,8 @@ def test_new_topic_triggers_one_browser_fetch_and_incremental_merge(tmp_path) ->
         checked_at=NOW - timedelta(minutes=3),
         observed=[post.payload.topic_id for post in cached],
     )
-    context.zsxq.owner_topic_ids.return_value = ["topic-20", *[
-        post.payload.topic_id for post in reversed(cached)
-    ]]
     browser = Mock()
-    browser.fetch_owner_posts.return_value = [_post("topic-20", 20), *cached]
+    browser.discover_owner_topics.return_value = _candidates([_post("topic-20", 20), *cached])
 
     result = OwnerPostsService(
         context,
@@ -249,14 +263,14 @@ def test_new_topic_triggers_one_browser_fetch_and_incremental_merge(tmp_path) ->
     assert len(result.posts) == ARTICLE_CACHE_LIMIT
     assert result.posts[0].payload.topic_id == "topic-20"
     assert "topic-0" not in {post.payload.topic_id for post in result.posts}
-    browser.fetch_owner_posts.assert_called_once()
+    browser.discover_owner_topics.assert_called_once()
 
 
 def test_lightweight_failure_preserves_existing_cache(tmp_path) -> None:
     context = _context(tmp_path)
     _save_cache(context, [_post("topic-1")], checked_at=NOW - timedelta(minutes=3))
-    context.zsxq.owner_topic_ids.side_effect = RuntimeError("网络暂不可用")
     browser = Mock()
+    browser.discover_owner_topics.side_effect = RuntimeError("网络暂不可用")
 
     with pytest.raises(RuntimeError, match="网络暂不可用"):
         OwnerPostsService(
@@ -268,15 +282,14 @@ def test_lightweight_failure_preserves_existing_cache(tmp_path) -> None:
     cache = load_owner_posts_cache(context, "account-1", "group-1")
     assert cache is not None
     assert [post.payload.topic_id for post in cache.posts] == ["topic-1"]
-    browser.fetch_owner_posts.assert_not_called()
+    browser.discover_owner_topics.assert_called_once()
 
 
 def test_force_full_refresh_bypasses_fresh_cache(tmp_path) -> None:
     context = _context(tmp_path)
     _save_cache(context, [_post("topic-1")], checked_at=NOW)
-    context.zsxq.owner_topic_ids.return_value = ["topic-2"]
     browser = Mock()
-    browser.fetch_owner_posts.return_value = [_post("topic-2", 2)]
+    browser.discover_owner_topics.return_value = _candidates([_post("topic-2", 2)])
 
     result = OwnerPostsService(
         context,
@@ -286,4 +299,4 @@ def test_force_full_refresh_bypasses_fresh_cache(tmp_path) -> None:
 
     assert result.status == "full"
     assert [post.payload.topic_id for post in result.posts] == ["topic-2"]
-    browser.fetch_owner_posts.assert_called_once()
+    browser.discover_owner_topics.assert_called_once()

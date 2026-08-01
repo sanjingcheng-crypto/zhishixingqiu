@@ -12,6 +12,7 @@ from xingqiu_forwarder.pipeline import DetectionPipeline
 from xingqiu_forwarder.renderer import RenderedPage
 from xingqiu_forwarder.security import EncryptedFileVault, PlaintextProtector
 from xingqiu_forwarder.storage import Storage
+from xingqiu_forwarder.topic_reader import TopicCandidate, TopicScope
 
 
 def paths(tmp_path: Path) -> AppPaths:
@@ -43,8 +44,39 @@ class FakeBrowser:
     def __init__(self, posts: list[ExtractedPost]) -> None:
         self.posts = posts
 
-    def fetch_owner_posts(self, **_kwargs) -> list[ExtractedPost]:
-        return self.posts
+    def discover_owner_topics(self, **_kwargs):
+        return tuple(
+            TopicCandidate(
+                post.payload.topic_id,
+                TopicScope(
+                    post.payload.planet_id,
+                    post.payload.planet_name,
+                    post.payload.owner_id,
+                    post.payload.owner_name,
+                ),
+                post.payload.published_at,
+                post.payload.text,
+            )
+            for post in self.posts
+        )
+
+    def read_topic_snapshot(self, candidate: TopicCandidate) -> ExtractedPost:
+        return next(
+            (post for post in self.posts if post.payload.topic_id == candidate.topic_id),
+            ExtractedPost(
+                PostPayload(
+                    candidate.topic_id,
+                    candidate.scope.planet_id,
+                    candidate.scope.planet_name,
+                    candidate.scope.owner_id,
+                    candidate.scope.owner_name,
+                    candidate.published_at,
+                    candidate.summary,
+                ),
+                (),
+                (),
+            ),
+        )
 
     def download_posts_images(self, posts, destination_root: Path):
         return {post.payload.topic_id: [] for post in posts}
@@ -219,7 +251,7 @@ def test_selected_cached_post_skips_fragile_topic_stream_reload(tmp_path: Path) 
     storage = configured_storage(app_paths)
     cached = extracted("cached-topic")
     browser = FakeBrowser([])
-    browser.fetch_owner_posts = Mock(side_effect=RuntimeError("主题流页面结构变化"))
+    browser.discover_owner_topics = Mock(side_effect=RuntimeError("主题流页面结构变化"))
     pipeline = DetectionPipeline(
         storage,
         app_paths,
@@ -233,7 +265,7 @@ def test_selected_cached_post_skips_fragile_topic_stream_reload(tmp_path: Path) 
     )
 
     assert preparation.payload.topic_id == "cached-topic"
-    browser.fetch_owner_posts.assert_not_called()
+    browser.discover_owner_topics.assert_not_called()
 
 
 def test_pdf_post_prepares_original_files_without_rendering_images(tmp_path: Path) -> None:

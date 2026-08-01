@@ -58,7 +58,6 @@ from ..target_group_config import (
     write_target_group_folder,
 )
 from ..version import APP_NAME, BUILD_EXPIRES_ON, VERSION
-from ..zsxq_cli import is_skill_permission_error
 from .browser_workers import BrowserLoginThread, UnifiedLoginResult, UnifiedLoginThread
 from .manual_send_worker import ManualLatestThread
 from .owner_posts_worker import OwnerPostsThread
@@ -1663,22 +1662,16 @@ class MainWindow(QWidget):
         owner_id: str,
         owner_name: str,
     ) -> list[str]:
-        try:
-            return MainWindow._unique_topic_ids(
-                self.context.zsxq.owner_topic_ids(group_id, owner_id)
-            )
-        except Exception as error:
-            if not is_skill_permission_error(error):
-                raise
-            # A planet may allow web access while its optional CLI Skill is disabled.
-            # Reuse the authenticated browser session only for that explicit case.
-            return KnowledgePlanetBrowser(self.context.paths).fetch_owner_topic_ids(
-                group_id=group_id,
-                group_name=group_name,
-                owner_id=owner_id,
-                owner_name=owner_name,
-                limit=30,
-            )
+        candidates = KnowledgePlanetBrowser(
+            self.context.paths, cli=self.context.zsxq
+        ).discover_owner_topics(
+            group_id=group_id,
+            group_name=group_name,
+            owner_id=owner_id,
+            owner_name=owner_name,
+            limit=30,
+        )
+        return MainWindow._unique_topic_ids(item.topic_id for item in candidates)
 
     def _enable_monitor(self) -> None:
         list_routes = getattr(self.context.storage, "list_forward_routes", None)

@@ -9,6 +9,7 @@ from xingqiu_forwarder.topic_reader import (
     TopicCandidate,
     TopicReader,
     TopicScope,
+    TopicSnapshot,
     WebTopicAdapter,
 )
 from xingqiu_forwarder.browser import ExtractedPost
@@ -141,3 +142,40 @@ def test_web_adapter_returns_the_same_candidate_contract() -> None:
         owner_name="星主",
         limit=30,
     )
+
+
+def test_snapshot_reader_prefers_cli_and_only_permission_limit_uses_web() -> None:
+    scope = TopicScope("planet-1", "测试星球", "owner-1", "星主")
+    candidate = TopicCandidate("topic-1", scope, "", "摘要")
+    expected = TopicSnapshot(
+        PostPayload(
+            "topic-1", "planet-1", "测试星球", "owner-1", "星主", "", "完整正文"
+        ),
+        (),
+        (),
+    )
+    cli = Mock()
+    cli.read_snapshot.return_value = expected
+    web = Mock()
+    reader = TopicReader(cli=cli, web=web)
+
+    assert reader.read_snapshot(candidate) == expected
+    web.read_snapshot.assert_not_called()
+
+    cli.read_snapshot.side_effect = ZsxqCliError(
+        "MCP tool error: planet Skill permission is not enabled"
+    )
+    web.read_snapshot.return_value = expected
+    assert reader.read_snapshot(candidate) == expected
+
+
+def test_snapshot_timeout_is_reported_without_web_fallback() -> None:
+    scope = TopicScope("planet-1", "测试星球", "owner-1", "星主")
+    candidate = TopicCandidate("topic-1", scope, "", "摘要")
+    cli = Mock()
+    cli.read_snapshot.side_effect = TimeoutError("snapshot timed out")
+    web = Mock()
+
+    with pytest.raises(TimeoutError, match="snapshot timed out"):
+        TopicReader(cli=cli, web=web).read_snapshot(candidate)
+    web.read_snapshot.assert_not_called()

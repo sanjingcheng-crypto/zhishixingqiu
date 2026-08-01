@@ -6,13 +6,14 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable, Sequence
 
-from .browser import BrowserExtractionError, ExtractedPost, KnowledgePlanetBrowser, TOPIC_URL
-from .models import MonitoredPlanet, PostPayload
+from .browser import BrowserExtractionError, ExtractedPost, KnowledgePlanetBrowser
+from .models import MonitoredPlanet
 from .paths import AppPaths
 from .pipeline import PipelineResult, PreparedFile
 from .renderer import PostRenderer, RenderLimitError
 from .security import EncryptedFileVault
 from .storage import Storage
+from .topic_reader import TopicCandidate
 
 
 WAIT_AFTER_PUBLISH = timedelta(minutes=10)
@@ -70,16 +71,16 @@ class MultiPlanetPipeline:
             if not routes:
                 continue
             posts = self._fetch_planet(planet)
-            observed = [post.payload.topic_id for post in posts]
+            observed = [post.topic_id for post in posts]
             if not planet.baseline_topic_ids:
                 self.storage.set_planet_baseline(planet.planet_id, observed, enabled=True)
                 continue
             baseline = set(planet.baseline_topic_ids)
             for post in reversed(posts):
-                topic_id = post.payload.topic_id
+                topic_id = post.topic_id
                 if topic_id in baseline or self.storage.has_topic(topic_id):
                     continue
-                published = self._parse(post.payload.published_at) or current
+                published = self._parse(post.published_at) or current
                 route_ids = [
                     route.route_id
                     for route in routes
@@ -104,7 +105,7 @@ class MultiPlanetPipeline:
     def _process_due(self, current: datetime) -> tuple[int, int]:
         queued = 0
         attention = 0
-        posts_by_planet: dict[str, list[ExtractedPost]] = {}
+        posts_by_planet: dict[str, list[TopicCandidate]] = {}
         planets = {item.planet_id: item for item in self.storage.list_monitored_planets()}
         for candidate in self.storage.due_topic_candidates(
             current.isoformat(timespec="seconds")
@@ -138,7 +139,7 @@ class MultiPlanetPipeline:
                     (
                         item
                         for item in posts_by_planet[planet.planet_id]
-                        if item.payload.topic_id == str(candidate["topic_id"])
+                        if item.topic_id == str(candidate["topic_id"])
                     ),
                     None,
                 )
@@ -146,7 +147,7 @@ class MultiPlanetPipeline:
                     raise BrowserExtractionError(
                         "文章已删除、不可见，或已不在可验证的主题范围内"
                     )
-                snapshot = self.browser.fetch_post_snapshot(post)
+                snapshot = self.browser.read_topic_snapshot(post)
                 post_id = self._prepare_and_enqueue(
                     snapshot,
                     route_ids=route_ids,
@@ -259,34 +260,14 @@ class MultiPlanetPipeline:
         )
         return True
 
-    def _fetch_planet(self, planet: MonitoredPlanet) -> list[ExtractedPost]:
-        candidates = self.browser.discover_owner_topics(
+    def _fetch_planet(self, planet: MonitoredPlanet) -> list[TopicCandidate]:
+        return list(self.browser.discover_owner_topics(
             group_id=planet.planet_id,
             group_name=planet.planet_name,
             owner_id=planet.owner_id,
             owner_name=planet.owner_name,
             limit=30,
-        )
-        return [
-            ExtractedPost(
-                PostPayload(
-                    topic_id=item.topic_id,
-                    planet_id=item.scope.planet_id,
-                    planet_name=item.scope.planet_name,
-                    owner_id=item.scope.owner_id,
-                    owner_name=item.scope.owner_name,
-                    published_at=item.published_at,
-                    text=item.summary,
-                    source_url=TOPIC_URL.format(
-                        group_id=item.scope.planet_id,
-                        topic_id=item.topic_id,
-                    ),
-                ),
-                (),
-                (),
-            )
-            for item in candidates
-        ]
+        ))
 
     def _clear(self, path: Path) -> None:
         if not path.exists():

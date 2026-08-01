@@ -29,6 +29,16 @@ def fallback() -> ExtractedPost:
     )
 
 
+def candidate() -> TopicCandidate:
+    post = fallback().payload
+    return TopicCandidate(
+        post.topic_id,
+        TopicScope(post.planet_id, post.planet_name, post.owner_id, post.owner_name),
+        post.published_at,
+        post.text,
+    )
+
+
 def test_browser_exposes_source_independent_topic_candidates() -> None:
     cli = Mock()
     cli.owner_topics.return_value = [
@@ -64,7 +74,7 @@ def test_owner_post_cli_failure_is_not_hidden_by_webpage_fallback() -> None:
     browser.configure_browser_runtime = Mock()
 
     with pytest.raises(RuntimeError, match="authorization expired"):
-        browser.fetch_owner_posts("planet-1", "测试星球", "owner-1", "星主")
+        browser.discover_owner_topics("planet-1", "测试星球", "owner-1", "星主")
 
     browser.configure_browser_runtime.assert_not_called()
 
@@ -79,41 +89,16 @@ def test_owner_post_skill_permission_uses_webpage_fallback() -> None:
     browser.cli = cli
     browser._fetch_owner_posts_from_web = Mock(return_value=expected)
 
-    result = browser.fetch_owner_posts(
+    result = browser.discover_owner_topics(
         "planet-1", "测试星球", "owner-1", "星主", limit=5
     )
 
-    assert result == expected
+    assert [item.topic_id for item in result] == ["topic-1"]
     browser._fetch_owner_posts_from_web.assert_called_once_with(
         group_id="planet-1",
         group_name="测试星球",
         owner_id="owner-1",
         owner_name="星主",
-        limit=5,
-    )
-
-
-def test_owner_topic_ids_skill_permission_uses_webpage_fallback() -> None:
-    cli = Mock()
-    cli.owner_topic_ids.side_effect = ZsxqCliError(
-        "error: get_group_topics: MCP tool error: planet Skill permission is not enabled"
-    )
-    browser = KnowledgePlanetBrowser.__new__(KnowledgePlanetBrowser)
-    browser.cli = cli
-    browser._fetch_owner_posts_from_web = Mock(
-        return_value=[SimpleNamespace(payload=SimpleNamespace(topic_id="topic-1"))]
-    )
-
-    result = browser.fetch_owner_topic_ids(
-        "planet-1", "娴嬭瘯鏄熺悆", "owner-1", "鏄熶富", limit=5
-    )
-
-    assert result == ["topic-1"]
-    browser._fetch_owner_posts_from_web.assert_called_once_with(
-        group_id="planet-1",
-        group_name="娴嬭瘯鏄熺悆",
-        owner_id="owner-1",
-        owner_name="鏄熶富",
         limit=5,
     )
 
@@ -150,7 +135,7 @@ def test_snapshot_uses_cli_detail_and_comments_without_webpage_dom() -> None:
     browser.cli = cli
     browser.configure_browser_runtime = Mock()
 
-    result = browser.fetch_post_snapshot(fallback())
+    result = browser.read_topic_snapshot(candidate())
 
     assert result.payload.text == "CLI 最新正文"
     assert [comment.comment_id for comment in result.payload.comments] == ["c1", "c2"]
@@ -174,7 +159,7 @@ def test_snapshot_skill_permission_uses_webpage_fallback() -> None:
     browser.cli = cli
     browser._fetch_post_snapshot_from_web = Mock(return_value=expected)
 
-    result = browser.fetch_post_snapshot(fallback())
+    result = browser.read_topic_snapshot(candidate())
 
     assert result == expected
     browser._fetch_post_snapshot_from_web.assert_called_once()

@@ -5,7 +5,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Callable
 
 from .app_context import AppContext
-from .browser import ExtractedPost, KnowledgePlanetBrowser, SourceFile
+from .browser import ExtractedPost, KnowledgePlanetBrowser, SourceFile, TOPIC_URL
 from .models import PostPayload
 from .pipeline import DetectionPipeline
 
@@ -134,12 +134,10 @@ class OwnerPostsService:
         if self._is_fresh(cache.checked_at) and not observed:
             return OwnerPostsResult(cache.posts, "cached", had_cache=True)
 
-        observed = observed or tuple(
-            self.context.zsxq.owner_topic_ids(
-                required["group_id"],
-                required["owner_id"],
-            )
-        )
+        fetched: list[ExtractedPost] | None = None
+        if not observed:
+            fetched = self._fetch(required)
+            observed = tuple(post.payload.topic_id for post in fetched)
         new_ids = tuple(
             topic_id
             for topic_id in observed
@@ -157,7 +155,7 @@ class OwnerPostsService:
             )
             return OwnerPostsResult(saved.posts, "unchanged", had_cache=True)
 
-        fetched = self._fetch(required)
+        fetched = fetched or self._fetch(required)
         new_id_set = set(new_ids)
         new_posts = [
             post for post in fetched if post.payload.topic_id in new_id_set
@@ -192,14 +190,9 @@ class OwnerPostsService:
                 )
             raise
         recent = tuple(fetched[:ARTICLE_CACHE_LIMIT])
-        try:
-            observed = self._recent_observed(required) or tuple(
-                self.context.zsxq.owner_topic_ids(
-                    required["group_id"], required["owner_id"]
-                )
-            )
-        except Exception:
-            observed = tuple(post.payload.topic_id for post in fetched)
+        observed = self._recent_observed(required) or tuple(
+            post.payload.topic_id for post in fetched
+        )
         saved = save_owner_posts_cache(
             self.context,
             str(self.context.storage.get_setting("skill_user_id", "")),
@@ -220,7 +213,27 @@ class OwnerPostsService:
         )
 
     def _fetch(self, required: dict[str, str]) -> list[ExtractedPost]:
-        posts = self.browser_factory().fetch_owner_posts(**required, limit=30)
+        candidates = self.browser_factory().discover_owner_topics(**required, limit=30)
+        posts = [
+            ExtractedPost(
+                PostPayload(
+                    topic_id=item.topic_id,
+                    planet_id=item.scope.planet_id,
+                    planet_name=item.scope.planet_name,
+                    owner_id=item.scope.owner_id,
+                    owner_name=item.scope.owner_name,
+                    published_at=item.published_at,
+                    text=item.summary,
+                    source_url=TOPIC_URL.format(
+                        group_id=item.scope.planet_id,
+                        topic_id=item.topic_id,
+                    ),
+                ),
+                (),
+                (),
+            )
+            for item in candidates
+        ]
         posts.sort(key=DetectionPipeline._latest_sort_key, reverse=True)
         return posts
 
