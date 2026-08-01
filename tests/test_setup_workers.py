@@ -48,12 +48,9 @@ def test_group_validation_thread_preserves_name_on_success(qtbot) -> None:
     assert results == ["测试群"]
 
 
-def test_group_validation_retries_one_transient_failure(qtbot) -> None:
+def test_group_validation_does_not_repeat_ui_automation_after_failure(qtbot) -> None:
     wechat = Mock()
-    wechat.validate_target.side_effect = [
-        RuntimeError("事件无法调用任何订户"),
-        None,
-    ]
+    wechat.validate_target.side_effect = RuntimeError("事件无法调用任何订户")
     thread = GroupValidationThread(wechat, "测试群")
     results = []
     failures = []
@@ -62,36 +59,21 @@ def test_group_validation_retries_one_transient_failure(qtbot) -> None:
 
     thread.run()
 
-    assert wechat.validate_target.call_count == 2
-    assert results == ["测试群"]
-    assert failures == []
+    wechat.validate_target.assert_called_once_with("测试群", require_group=True)
+    assert results == []
+    assert failures == ["事件无法调用任何订户"]
 
 
-def test_group_import_validates_every_name_before_success(qtbot) -> None:
+def test_group_import_cancel_requested_during_last_validation_discards_result(qtbot) -> None:
     wechat = Mock()
-    thread = GroupImportThread(wechat, ["群一", "群二"])
-    progress = []
+    thread = GroupImportThread(wechat, ["群一"])
+    wechat.validate_target.side_effect = lambda *_args, **_kwargs: thread.request_cancel()
     results = []
-    thread.progress.connect(progress.append)
+    cancelled = []
     thread.succeeded.connect(results.append)
-
-    thread.run()
-
-    assert [call.args[0] for call in wechat.validate_target.call_args_list] == ["群一", "群二"]
-    assert progress == ["正在验证 1/2：群一", "正在验证 2/2：群二"]
-    assert results == [["群一", "群二"]]
-
-
-def test_group_import_failure_does_not_emit_partial_success(qtbot) -> None:
-    wechat = Mock()
-    wechat.validate_target.side_effect = [None, RuntimeError("微信群不存在")]
-    thread = GroupImportThread(wechat, ["群一", "错误群"])
-    results = []
-    failures = []
-    thread.succeeded.connect(results.append)
-    thread.failed.connect(failures.append)
+    thread.cancelled.connect(lambda: cancelled.append(True))
 
     thread.run()
 
     assert results == []
-    assert failures == ["群“错误群”验证失败：微信群不存在"]
+    assert cancelled == [True]

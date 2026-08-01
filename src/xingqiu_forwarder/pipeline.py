@@ -13,6 +13,7 @@ from .paths import AppPaths
 from .renderer import PostRenderer, RenderLimitError, RenderedPage
 from .security import EncryptedFileVault
 from .storage import Storage
+from .topic_reader import TopicCandidate
 
 
 @dataclass(frozen=True)
@@ -40,14 +41,16 @@ class PreparedFile:
 
 
 class BrowserGateway(Protocol):
-    def fetch_owner_posts(
+    def discover_owner_topics(
         self,
         group_id: str,
         group_name: str,
         owner_id: str,
         owner_name: str,
         limit: int = 30,
-    ) -> list[ExtractedPost]: ...
+    ) -> tuple[TopicCandidate, ...]: ...
+
+    def read_topic_snapshot(self, candidate: TopicCandidate) -> ExtractedPost: ...
 
     def download_posts_images(
         self,
@@ -89,7 +92,7 @@ class DetectionPipeline:
         if not all((group_id, group_name, owner_id, owner_name)):
             return PipelineResult("not_configured", detail="知识星球和星主尚未配置")
 
-        posts = self.browser.fetch_owner_posts(
+        posts = self._discover_posts(
             group_id=group_id,
             group_name=group_name,
             owner_id=owner_id,
@@ -102,7 +105,7 @@ class DetectionPipeline:
         )
         if not known and not baseline_initialized:
             self.storage.set_setting(
-                "known_topic_ids", [post.payload.topic_id for post in posts][-500:]
+                "known_topic_ids", [post.topic_id for post in posts][-500:]
             )
             self.storage.set_setting("known_topic_baseline_initialized", True)
             self.storage.set_setting("last_browser_check", {"status": "baseline_initialized"})
@@ -111,17 +114,17 @@ class DetectionPipeline:
         new_posts = [
             post
             for post in reversed(posts)
-            if post.payload.topic_id not in known and not self.storage.has_topic(post.payload.topic_id)
+            if post.topic_id not in known and not self.storage.has_topic(post.topic_id)
         ]
         if not new_posts:
             self.storage.set_setting("last_browser_check", {"status": "unchanged"})
             return PipelineResult("unchanged")
 
         current_time = now or datetime.now(timezone.utc)
-        eligible: list[ExtractedPost] = []
+        eligible: list[TopicCandidate] = []
         too_old = 0
         for post in new_posts:
-            published = self._parse_published_at(post.payload.published_at)
+            published = self._parse_published_at(post.published_at)
             if published is not None and current_time.astimezone(published.tzinfo) - published > timedelta(days=7):
                 too_old += 1
                 continue
@@ -138,14 +141,15 @@ class DetectionPipeline:
                 detail="待补查新帖超过 20 篇，已暂停自动发送",
             )
 
+        eligible_snapshots = [self.browser.read_topic_snapshot(post) for post in eligible]
         downloadable = [
             post
-            for post in eligible
+            for post in eligible_snapshots
             if not post.unsupported_attachments and not post.pdf_files
         ]
         pdf_posts = [
             post
-            for post in eligible
+            for post in eligible_snapshots
             if not post.unsupported_attachments and post.pdf_files
         ]
         image_root = self.paths.temporary / "source-images"
@@ -160,7 +164,7 @@ class DetectionPipeline:
         attention = too_old
         processed_ids: list[str] = []
         try:
-            for post in eligible:
+            for post in eligible_snapshots:
                 try:
                     if post.unsupported_attachments:
                         labels = "、".join(post.unsupported_attachments)
@@ -234,7 +238,7 @@ class DetectionPipeline:
     def prepare_manual_send(
         self,
         topic_id: str | None = None,
-        selected_post: ExtractedPost | None = None,
+        selected_post: TopicCandidate | None = None,
     ) -> ManualPostPreparation:
         group_id = str(self.storage.get_setting("planet_id") or "")
         group_name = str(self.storage.get_setting("planet_name") or "")
@@ -244,11 +248,11 @@ class DetectionPipeline:
             raise ValueError("知识星球和星主尚未配置")
 
         if selected_post is not None:
-            if topic_id and selected_post.payload.topic_id != topic_id:
+            if topic_id and selected_post.topic_id != topic_id:
                 raise ValueError("所选文章与缓存内容不一致，请刷新文章列表")
-            selected = selected_post
+            selected_candidate = selected_post
         else:
-            posts = self.browser.fetch_owner_posts(
+            posts = self._discover_posts(
                 group_id=group_id,
                 group_name=group_name,
                 owner_id=owner_id,
@@ -259,23 +263,22 @@ class DetectionPipeline:
                 raise ValueError("当前主题流前 30 条中没有找到该星主的原帖")
             if topic_id:
                 selected = next(
-                    (post for post in posts if post.payload.topic_id == topic_id),
+                    (post for post in posts if post.topic_id == topic_id),
                     None,
                 )
                 if selected is None:
                     raise ValueError("所选文章已不在当前主题流前 30 条中，请刷新文章列表")
             else:
                 selected = max(posts, key=self._latest_sort_key)
+            selected_candidate = selected
+
+        selected = self.browser.read_topic_snapshot(selected_candidate)
         if selected.unsupported_attachments:
             labels = "、".join(selected.unsupported_attachments)
             raise ValueError(f"所选原帖包含暂不支持的附件：{labels}")
 
-        snapshot_fetch = getattr(self.browser, "fetch_post_snapshot", None)
-        if callable(snapshot_fetch):
-            selected = snapshot_fetch(selected)
-
         queue_topic_id = f"{selected.payload.topic_id}#manual#{uuid.uuid4().hex}"
-        if selected.pdf_files and not callable(snapshot_fetch):
+        if selected.pdf_files and not selected.image_urls:
             pdf_root = self.paths.temporary / "manual-source-pdfs"
             try:
                 pdf_map = self.browser.download_posts_pdfs([selected], pdf_root)
@@ -310,6 +313,23 @@ class DetectionPipeline:
             self._clear_source_images(image_root)
             self._clear_source_images(pdf_root)
         return ManualPostPreparation(selected.payload, queue_topic_id, pages, files)
+
+    def _discover_posts(
+        self,
+        *,
+        group_id: str,
+        group_name: str,
+        owner_id: str,
+        owner_name: str,
+        limit: int,
+    ) -> list[TopicCandidate]:
+        return list(self.browser.discover_owner_topics(
+            group_id=group_id,
+            group_name=group_name,
+            owner_id=owner_id,
+            owner_name=owner_name,
+            limit=limit,
+        ))
 
     def _store_pdf_files(
         self,
@@ -350,11 +370,11 @@ class DetectionPipeline:
         return parsed.replace(tzinfo=timezone.utc) if parsed.tzinfo is None else parsed
 
     @classmethod
-    def _latest_sort_key(cls, post: ExtractedPost) -> tuple[int, datetime, str]:
-        published = cls._parse_published_at(post.payload.published_at)
+    def _latest_sort_key(cls, post: TopicCandidate) -> tuple[int, datetime, str]:
+        published = cls._parse_published_at(post.published_at)
         if published is None:
-            return (0, datetime.min.replace(tzinfo=timezone.utc), post.payload.published_at)
-        return (1, published.astimezone(timezone.utc), post.payload.published_at)
+            return (0, datetime.min.replace(tzinfo=timezone.utc), post.published_at)
+        return (1, published.astimezone(timezone.utc), post.published_at)
 
     def _clear_source_images(self, image_root: Path) -> None:
         if not image_root.exists():

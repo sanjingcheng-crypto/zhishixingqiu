@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -24,6 +25,63 @@ def make_payload(topic_id: str = "topic-1") -> PostPayload:
         text="第一段\n第二段",
         source_url=f"https://wx.zsxq.com/group/planet-1/topic/{topic_id}",
     )
+
+
+def test_content_snapshots_are_immutable_and_changed_content_creates_a_new_version(
+    tmp_path: Path,
+) -> None:
+    storage = make_storage(tmp_path)
+    original = make_payload()
+
+    first = storage.save_content_snapshot(original)
+    second = storage.save_content_snapshot(replace(original, text="编辑后的完整正文"))
+
+    assert second.snapshot_id != first.snapshot_id
+    assert storage.get_content_snapshot(first.snapshot_id).payload.text == original.text
+    assert storage.get_content_snapshot(second.snapshot_id).payload.text == "编辑后的完整正文"
+
+
+def test_queued_post_keeps_its_original_snapshot_after_topic_changes(tmp_path: Path) -> None:
+    storage = make_storage(tmp_path)
+    storage.add_target_group("群一")
+    original = make_payload()
+    first = storage.save_content_snapshot(original)
+
+    post_id = storage.enqueue_content_snapshot(
+        first.snapshot_id,
+        [("records/topic-1/page.bin", 1080, 2000)],
+    )
+    storage.save_content_snapshot(replace(original, text="后来编辑的正文"))
+
+    assert storage.get_post_payload(post_id).text == original.text
+
+
+def test_changed_topic_can_create_a_new_snapshot_and_send_session(tmp_path: Path) -> None:
+    storage = make_storage(tmp_path)
+    storage.add_target_group("群一")
+    original = make_payload()
+    first_snapshot = storage.save_content_snapshot(original)
+    first_post = storage.enqueue_content_snapshot(
+        first_snapshot.snapshot_id,
+        [("records/first.bin", 1080, 1200)],
+        queue_topic_id="topic-1#snapshot#first",
+        force_resend=True,
+    )
+    changed_snapshot = storage.save_content_snapshot(
+        replace(original, text="重新获取后的完整正文")
+    )
+    changed_post = storage.enqueue_content_snapshot(
+        changed_snapshot.snapshot_id,
+        [("records/changed.bin", 1080, 1200)],
+        queue_topic_id="topic-1#snapshot#changed",
+        force_resend=True,
+    )
+
+    assert changed_post != first_post
+    assert storage.get_post_content_snapshot(first_post).snapshot_id == first_snapshot.snapshot_id
+    assert storage.get_post_content_snapshot(changed_post).snapshot_id == changed_snapshot.snapshot_id
+    assert storage.get_post_payload(first_post).text == original.text
+    assert storage.get_post_payload(changed_post).text == "重新获取后的完整正文"
 
 
 def test_target_groups_are_unique_ordered_and_limited(tmp_path: Path) -> None:
@@ -90,6 +148,21 @@ def test_manual_enqueue_allows_confirmed_resend_and_preserves_source_topic(tmp_p
     assert storage.was_topic_sent("topic-1") is True
     assert storage.next_pending_delivery(second_id) is not None
     assert storage.get_setting("known_topic_ids") == ["topic-1"]
+
+
+def test_manual_send_record_is_bound_to_a_persisted_content_snapshot(tmp_path: Path) -> None:
+    storage = make_storage(tmp_path)
+    storage.add_target_group("群一")
+    payload = make_payload()
+
+    post_id = storage.enqueue_manual_post(
+        payload,
+        "topic-1#manual#snapshot",
+        [("records/manual.bin", 1080, 1200)],
+    )
+
+    snapshot = storage.get_post_content_snapshot(post_id)
+    assert snapshot.payload == payload
 
 
 def test_failure_resumes_without_repeating_sent_pages(tmp_path: Path) -> None:

@@ -37,6 +37,21 @@ class ZsxqCliError(RuntimeError):
     pass
 
 
+def is_skill_permission_error(error: BaseException | str) -> bool:
+    """Return whether the CLI explicitly reports a planet Skill permission gap."""
+    text = str(error).casefold()
+    permission_markers = (
+        "permission",
+        "skill permission",
+        "\u6743\u9650",
+        "\u672a\u5f00\u901a",
+    )
+    scope_markers = ("get_group_topics", "mcp tool error", "skill")
+    return any(marker in text for marker in permission_markers) and any(
+        marker in text for marker in scope_markers
+    )
+
+
 class ZsxqCli:
     def __init__(self, executable: Path | None = None, timeout: int = 45) -> None:
         self.executable = executable or self.discover_executable()
@@ -179,6 +194,55 @@ class ZsxqCli:
             if str(item.get("topic_id") or item.get("id") or ""):
                 topics.append(dict(item))
         return topics
+
+    def topic_info(self, topic_id: str) -> dict[str, Any]:
+        payload = self.run_json(
+            "topic",
+            "+detail",
+            "--topic-id",
+            str(topic_id),
+            "--json",
+        )
+        value = payload.get("topic", payload) if isinstance(payload, dict) else payload
+        if not isinstance(value, dict):
+            raise ZsxqCliError("知识星球主题详情响应格式不正确")
+        return dict(value)
+
+    def topic_comments(
+        self,
+        topic_id: str,
+        *,
+        page_size: int = 30,
+        max_pages: int = 50,
+    ) -> list[dict[str, Any]]:
+        comments: list[dict[str, Any]] = []
+        index = ""
+        for _page in range(max_pages):
+            params: dict[str, Any] = {
+                "topic_id": str(topic_id),
+                "count": int(page_size),
+            }
+            if index:
+                params["index"] = index
+            payload = self.run_json(
+                "api",
+                "call",
+                "get_topic_comments",
+                "--params",
+                json.dumps(params, ensure_ascii=False),
+            )
+            values = payload.get("comments", []) if isinstance(payload, dict) else []
+            if not isinstance(values, list):
+                raise ZsxqCliError("知识星球评论响应格式不正确")
+            comments.extend(dict(item) for item in values if isinstance(item, dict))
+            has_more = bool(payload.get("has_more")) if isinstance(payload, dict) else False
+            next_index = str(payload.get("index") or "") if isinstance(payload, dict) else ""
+            if not has_more:
+                return comments
+            if not next_index or next_index == index:
+                raise ZsxqCliError("知识星球评论分页游标无效")
+            index = next_index
+        raise ZsxqCliError("知识星球评论页数超过安全上限")
 
     def run_json(self, *arguments: str) -> Any:
         completed = self._run(*arguments)

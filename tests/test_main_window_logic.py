@@ -3,7 +3,7 @@ from __future__ import annotations
 import base64
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
 from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QApplication, QDialog, QFileDialog, QMessageBox, QPushButton, QWidget
@@ -15,6 +15,7 @@ from xingqiu_forwarder.browser import (
     WebIdentity,
 )
 from xingqiu_forwarder.models import DeliveryState, PostPayload, PostState
+from xingqiu_forwarder.monitor_activation import MonitorActivationError
 from xingqiu_forwarder.pipeline import ManualPostPreparation, PreparedFile
 from xingqiu_forwarder.renderer import RenderedPage
 from xingqiu_forwarder.target_group_config import (
@@ -22,6 +23,7 @@ from xingqiu_forwarder.target_group_config import (
     read_target_group_folder,
     write_target_group_folder,
 )
+from xingqiu_forwarder.topic_reader import TopicCandidate, TopicScope
 from xingqiu_forwarder.ui.main_window import MainWindow
 from xingqiu_forwarder.ui.browser_workers import UnifiedLoginResult
 from xingqiu_forwarder.zsxq_cli import ZsxqIdentity
@@ -173,73 +175,120 @@ def test_start_monitor_automatically_runs_missing_web_validation() -> None:
     window._enable_monitor.assert_not_called()
 
 
-def test_enable_monitor_initializes_owner_topic_baseline_before_scheduling(
+def test_enable_monitor_delegates_business_invariants_to_headless_service(
     monkeypatch,
 ) -> None:
     storage = _Storage()
-    storage.settings.update(
-        {
-            "known_topic_ids": ["old-topic"],
-            "owner_topic_baseline": None,
-            "skill_interval": 2,
-            "browser_interval": 1,
-        }
-    )
-    zsxq = Mock()
-    zsxq.owner_topic_ids.return_value = ["newest-topic", "old-topic"]
+    source = Mock()
     scheduler = Mock()
+    service = Mock()
+    service_factory = Mock(return_value=service)
+    monkeypatch.setattr(
+        "xingqiu_forwarder.ui.main_window.KnowledgePlanetBrowser",
+        Mock(return_value=source),
+    )
     monkeypatch.setattr(
         "xingqiu_forwarder.ui.main_window.WindowsTaskScheduler",
         Mock(return_value=scheduler),
     )
+    monkeypatch.setattr(
+        "xingqiu_forwarder.ui.main_window.MonitorActivationService",
+        service_factory,
+        raising=False,
+    )
     window = SimpleNamespace(
-        context=SimpleNamespace(storage=storage, zsxq=zsxq),
+        context=SimpleNamespace(storage=storage, zsxq=Mock(), paths=Path("data")),
         refresh_all=Mock(),
     )
 
     MainWindow._enable_monitor(window)
 
-    zsxq.owner_topic_ids.assert_called_once_with("group-1", "owner-1")
-    assert storage.settings["owner_topic_baseline"] == [
-        "newest-topic",
-        "old-topic",
-    ]
-    assert storage.settings["known_topic_ids"] == ["old-topic", "newest-topic"]
-    assert storage.settings["known_topic_baseline_initialized"] is True
-    assert storage.settings["owner_topic_observed_scope"]["account_id"] == "user-1"
-    assert storage.settings["owner_topic_observed_scope"]["group_id"] == "group-1"
-    assert storage.settings["owner_topic_observed_scope"]["topic_ids"] == [
-        "newest-topic",
-        "old-topic",
-    ]
-    assert storage.settings["monitor_enabled"] is True
-    scheduler.install.assert_called_once_with(2, 1)
+    service_factory.assert_called_once_with(storage, source, scheduler)
+    service.activate.assert_called_once_with()
+    window.refresh_all.assert_called_once_with()
 
 
-def test_enable_monitor_stays_paused_when_topic_baseline_cannot_be_read(
-    monkeypatch,
-) -> None:
-    storage = _Storage()
-    storage.settings["owner_topic_baseline"] = None
-    zsxq = Mock()
-    zsxq.owner_topic_ids.side_effect = RuntimeError("网络暂不可用")
+def test_enable_monitor_only_presents_headless_activation_error(monkeypatch) -> None:
+    service = Mock()
+    service.activate.side_effect = MonitorActivationError(
+        "baseline_failed", "无法建立监控基线：网络不可用"
+    )
+    monkeypatch.setattr(
+        "xingqiu_forwarder.ui.main_window.MonitorActivationService",
+        Mock(return_value=service),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        "xingqiu_forwarder.ui.main_window.KnowledgePlanetBrowser", Mock()
+    )
+    monkeypatch.setattr(
+        "xingqiu_forwarder.ui.main_window.WindowsTaskScheduler", Mock()
+    )
     critical = Mock()
-    scheduler = Mock()
     monkeypatch.setattr(QMessageBox, "critical", critical)
-    monkeypatch.setattr(
-        "xingqiu_forwarder.ui.main_window.WindowsTaskScheduler",
-        Mock(return_value=scheduler),
-    )
     window = SimpleNamespace(
-        context=SimpleNamespace(storage=storage, zsxq=zsxq),
+        context=SimpleNamespace(storage=_Storage(), zsxq=Mock(), paths=Path("data")),
         refresh_all=Mock(),
     )
 
     MainWindow._enable_monitor(window)
 
-    assert storage.settings["monitor_enabled"] is False
-    scheduler.install.assert_not_called()
-    critical.assert_called_once()
+    critical.assert_called_once_with(window, "监控启动失败", "无法建立监控基线：网络不可用")
+    window.refresh_all.assert_called_once_with()
+
+
+def test_save_intervals_delegates_atomic_update_to_headless_service(
+    monkeypatch,
+) -> None:
+    service = Mock()
+    service_factory = Mock(return_value=service)
+    scheduler = Mock()
+    monkeypatch.setattr(
+        "xingqiu_forwarder.ui.main_window.MonitorIntervalService",
+        service_factory,
+    )
+    monkeypatch.setattr(
+        "xingqiu_forwarder.ui.main_window.WindowsTaskScheduler",
+        Mock(return_value=scheduler),
+    )
+    monkeypatch.setattr(QMessageBox, "information", Mock())
+    window = SimpleNamespace(
+        context=SimpleNamespace(storage=_Storage()),
+        skill_interval=SimpleNamespace(value=lambda: 5),
+        browser_interval=SimpleNamespace(value=lambda: 2),
+    )
+
+    MainWindow._save_intervals(window)
+
+    service_factory.assert_called_once_with(window.context.storage, scheduler)
+    service.update.assert_called_once_with(5, 2)
+
+
+def test_shutdown_waits_for_cooperative_job_without_terminating() -> None:
+    cooperative = Mock(
+        cooperative_cancellation=True,
+        isRunning=Mock(return_value=True),
+    )
+    cooperative.wait.side_effect = [False, True]
+    window = SimpleNamespace(
+        health_refresh_timer=Mock(),
+        planet_list_timeout=Mock(),
+        group_validation_timeout=Mock(),
+        group_import_timeout=Mock(),
+        unified_login_thread=cooperative,
+        browser_login_thread=None,
+        manual_latest_thread=None,
+        owner_posts_thread=None,
+        planet_list_thread=None,
+        group_validation_thread=None,
+        group_import_thread=None,
+    )
+
+    MainWindow.shutdown_background_tasks(window, timeout_ms=0)
+
+    cooperative.requestInterruption.assert_called_once_with()
+    assert cooperative.wait.call_args_list == [call(0), call()]
+    cooperative.terminate.assert_not_called()
 
 
 def test_unverifiable_web_account_is_accepted_from_group_access_without_prompt() -> None:
@@ -374,15 +423,110 @@ def test_skill_authorization_without_web_identity_is_not_reported_as_logged_in(
     information.assert_not_called()
 
 
+def test_account_switch_preserves_current_selection_until_new_identity_is_verified(
+    monkeypatch,
+) -> None:
+    monkeypatch.setattr(QMessageBox, "warning", Mock(return_value=QMessageBox.Yes))
+    storage = _Storage()
+    clear_selection = Mock()
+    window = SimpleNamespace(
+        unified_login_thread=None,
+        browser_login_thread=None,
+        context=SimpleNamespace(storage=storage),
+        account_switch_previous_user_id="",
+        account_switch_previous_user_name="",
+        account_switch_pending=False,
+        _clear_account_selection=clear_selection,
+        refresh_all=Mock(),
+        _start_unified_login=Mock(),
+    )
+
+    MainWindow._start_account_switch(window)
+
+    clear_selection.assert_not_called()
+    assert storage.settings["planet_id"] == "group-1"
+    assert window.account_switch_pending is True
+    window._start_unified_login.assert_called_once_with(switch_account=True)
+
+
+def test_verified_account_switch_clears_old_selection_before_saving_new_identity() -> None:
+    storage = _Storage()
+    window = SimpleNamespace(
+        account_switch_pending=True,
+        context=SimpleNamespace(storage=storage),
+        _clear_account_selection=Mock(),
+        _set_account_status=Mock(),
+        _load_planets=Mock(),
+        account_hint=Mock(),
+    )
+
+    MainWindow._unified_login_succeeded(
+        window,
+        UnifiedLoginResult(ZsxqIdentity("user-2", "新用户"), None),
+    )
+
+    window._clear_account_selection.assert_called_once_with()
+    assert storage.settings["skill_user_id"] == "user-2"
+    assert window.account_switch_pending is False
+
+
 def test_validation_failure_returns_focus_to_application(monkeypatch) -> None:
     critical = Mock()
     monkeypatch.setattr(QMessageBox, "critical", critical)
-    window = SimpleNamespace(_activate_main_window=Mock())
+    window = SimpleNamespace(
+        _activate_main_window=Mock(),
+        send_controller=SimpleNamespace(overlay=Mock()),
+    )
 
     MainWindow._group_validation_failed(window, "瞬时错误")
 
     window._activate_main_window.assert_called_once_with()
+    window.send_controller.overlay.hide.assert_called_once_with()
     critical.assert_called_once()
+
+
+def test_route_validation_shows_blocking_overlay_before_worker_starts(monkeypatch) -> None:
+    created = {}
+
+    class _Signal:
+        def connect(self, callback) -> None:
+            self.callback = callback
+
+    class _Thread:
+        def __init__(self, wechat, name) -> None:
+            created["wechat"] = wechat
+            created["name"] = name
+            self.succeeded_details = _Signal()
+            self.failed = _Signal()
+            self.finished = _Signal()
+            self.start = Mock()
+
+    monkeypatch.setattr(
+        "xingqiu_forwarder.ui.main_window.GroupValidationThread",
+        _Thread,
+    )
+    overlay = Mock()
+    window = SimpleNamespace(
+        send_controller=SimpleNamespace(is_busy=lambda: False, overlay=overlay),
+        context=SimpleNamespace(wechat=object()),
+        pending_route_planet_id="",
+        group_name=Mock(),
+        route_planet_combo=Mock(),
+        add_group_button=Mock(),
+        group_file_status=Mock(),
+        group_validation_thread=None,
+        group_validation_timeout=Mock(),
+        _route_validation_succeeded=Mock(),
+        _group_validation_failed=Mock(),
+        _group_validation_finished=Mock(),
+    )
+
+    MainWindow._start_route_validation(window, "planet-1", "测试群")
+
+    overlay.show_automation.assert_called_once_with("测试群")
+    assert created["name"] == "测试群"
+    window.group_validation_timeout.start.assert_called_once_with()
+    window.group_validation_thread.start.assert_called_once_with()
 
 
 def test_validation_finished_restores_csv_import_availability() -> None:
@@ -398,6 +542,7 @@ def test_validation_finished_restores_csv_import_availability() -> None:
         route_planet_combo=Mock(),
         add_group_button=Mock(),
         import_groups_button=Mock(),
+        send_controller=SimpleNamespace(overlay=Mock()),
         refresh_all=Mock(),
         _activate_main_window=Mock(),
     )
@@ -410,18 +555,11 @@ def test_validation_finished_restores_csv_import_availability() -> None:
 
 
 def test_article_title_uses_first_nonempty_line_and_truncates() -> None:
-    post = ExtractedPost(
-        PostPayload(
-            topic_id="topic-1",
-            planet_id="planet-1",
-            planet_name="测试星球",
-            owner_id="owner-1",
-            owner_name="星主",
-            published_at="2026-07-29T12:00:00+08:00",
-            text="\n  " + "标题" * 30 + "\n第二行",
-        ),
-        (),
-        (),
+    post = TopicCandidate(
+        "topic-1",
+        TopicScope("planet-1", "测试星球", "owner-1", "星主"),
+        "2026-07-29T12:00:00+08:00",
+        "\n  " + "标题" * 30 + "\n第二行",
     )
 
     title = MainWindow._article_title(post)
@@ -429,41 +567,15 @@ def test_article_title_uses_first_nonempty_line_and_truncates() -> None:
     assert title == "标题" * 24 + "…"
 
 
-def test_article_title_labels_image_only_post() -> None:
-    post = ExtractedPost(
-        PostPayload(
-            topic_id="topic-1",
-            planet_id="planet-1",
-            planet_name="测试星球",
-            owner_id="owner-1",
-            owner_name="星主",
-            published_at="2026-07-29T12:00:00+08:00",
-            text="",
-        ),
-        ("https://example.com/image.jpg",),
-        (),
+def test_article_title_labels_empty_summary() -> None:
+    post = TopicCandidate(
+        "topic-1",
+        TopicScope("planet-1", "测试星球", "owner-1", "星主"),
+        "2026-07-29T12:00:00+08:00",
+        "",
     )
 
-    assert MainWindow._article_title(post) == "图片帖子"
-
-
-def test_article_title_uses_pdf_filename_when_text_is_empty() -> None:
-    post = ExtractedPost(
-        PostPayload(
-            topic_id="topic-1",
-            planet_id="planet-1",
-            planet_name="测试星球",
-            owner_id="owner-1",
-            owner_name="星主",
-            published_at="2026-07-29T12:00:00+08:00",
-            text="",
-        ),
-        (),
-        (),
-        (SourceFile("file-1", "行业报告.pdf"),),
-    )
-
-    assert MainWindow._article_title(post) == "行业报告.pdf"
+    assert MainWindow._article_title(post) == "无文字摘要"
 
 
 def test_record_summary_uses_first_nonempty_line_without_hover_copy() -> None:

@@ -43,7 +43,13 @@ def check_skill_once() -> WorkerResult:
     if not owner_id:
         return WorkerResult("not_configured", "尚未确认监控星主")
     try:
-        observed = ZsxqCli().owner_topic_ids(str(group_id), str(owner_id))
+        cli = ZsxqCli()
+        observed = [item.topic_id for item in KnowledgePlanetBrowser(paths, cli=cli).discover_owner_topics(
+            group_id=str(group_id),
+            group_name=str(storage.get_setting("planet_name", "")),
+            owner_id=str(owner_id),
+            owner_name=str(storage.get_setting("owner_name", "")),
+        )]
         storage.set_setting(
             "owner_topic_observed_scope",
             {
@@ -141,10 +147,16 @@ def _check_v2_once(
     changed = False
     try:
         cli = ZsxqCli()
+        browser = KnowledgePlanetBrowser(paths, cli=cli)
         for planet in storage.list_monitored_planets():
             if not planet.enabled:
                 continue
-            observed = cli.owner_topic_ids(planet.planet_id, planet.owner_id)
+            observed = [item.topic_id for item in browser.discover_owner_topics(
+                group_id=planet.planet_id,
+                group_name=planet.planet_name,
+                owner_id=planet.owner_id,
+                owner_name=planet.owner_name,
+            )]
             storage.set_setting(
                 f"owner_topic_observed_scope:{planet.planet_id}",
                 {

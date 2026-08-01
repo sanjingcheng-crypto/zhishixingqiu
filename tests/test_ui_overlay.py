@@ -60,3 +60,18 @@ def test_long_overlay_error_is_keyboard_accessible_and_recoverable(qtbot) -> Non
 
     overlay.show_sending(1, 1, 1, 1)
     assert overlay.windowFlags() & Qt.WindowDoesNotAcceptFocus
+
+
+def test_automation_overlay_warns_until_validation_finishes(qtbot) -> None:
+    overlay = SendOverlay()
+    qtbot.addWidget(overlay)
+
+    overlay.show_automation("测试群")
+
+    assert overlay.isVisible()
+    assert overlay.title.text() == "正在验证微信目标"
+    assert "不要操作鼠标和键盘" in overlay.message.text()
+    assert "测试群" in overlay.progress_label.text()
+    assert overlay.windowFlags() & Qt.WindowDoesNotAcceptFocus
+    assert not overlay.continue_button.isVisible()
+    assert not overlay.postpone_button.isVisible()

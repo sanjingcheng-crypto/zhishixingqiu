@@ -8,11 +8,13 @@ from PySide6.QtWidgets import QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWi
 class SendOverlay(QWidget):
     countdown_finished = Signal()
     continue_requested = Signal()
+    retry_requested = Signal()
     postpone_requested = Signal()
     details_requested = Signal(str)
 
     COLORS = {
         "preparing": QColor("#C47B14"),
+        "automation": QColor("#0F766E"),
         "sending": QColor("#0F766E"),
         "paused": QColor("#C47B14"),
         "success": QColor("#21875B"),
@@ -62,7 +64,10 @@ class SendOverlay(QWidget):
         self.continue_button.setAccessibleName("继续发送")
         self.postpone_button = QPushButton("稍后 10 分钟")
         self.postpone_button.setAccessibleName("推迟发送十分钟")
+        self.retry_button = QPushButton("确认未发送并重试")
+        self.retry_button.setAccessibleName("确认未发送并重试")
         self.continue_button.clicked.connect(self.continue_requested)
+        self.retry_button.clicked.connect(self.retry_requested)
         self.postpone_button.clicked.connect(self.postpone_requested)
         button_style = (
             "QPushButton{min-height:30px;border:1px solid #CBD8D4;border-radius:10px;padding:0 8px;"
@@ -70,11 +75,14 @@ class SendOverlay(QWidget):
             "QPushButton:hover{border-color:#8EAAA3;background:#F2F8F6;}"
         )
         self.continue_button.setStyleSheet(button_style)
+        self.retry_button.setStyleSheet(button_style)
         self.postpone_button.setStyleSheet(button_style)
         buttons.addWidget(self.continue_button)
+        buttons.addWidget(self.retry_button)
         buttons.addWidget(self.postpone_button)
         layout.addLayout(buttons)
         self.continue_button.hide()
+        self.retry_button.hide()
         self.details_button.hide()
 
         self.timer = QTimer(self)
@@ -98,6 +106,7 @@ class SendOverlay(QWidget):
         self.continue_button.setAccessibleName("继续发送")
         self.postpone_button.setText("稍后 10 分钟")
         self.continue_button.hide()
+        self.retry_button.hide()
         self.postpone_button.show()
         self.details_button.hide()
         self._move_to_anchor_center()
@@ -135,6 +144,23 @@ class SendOverlay(QWidget):
                 f"{item_label} {page_index}/{page_count}"
             )
         self.continue_button.hide()
+        self.retry_button.hide()
+        self.postpone_button.hide()
+        self.details_button.hide()
+        self._move_to_anchor_center()
+        self.show()
+        self.raise_()
+        self.update()
+
+    def show_automation(self, target_name: str) -> None:
+        self._set_actionable(False)
+        self.timer.stop()
+        self._state = "automation"
+        self._progress = 0.0
+        self._set_copy("正在验证微信目标", "请暂时不要操作鼠标和键盘")
+        self.progress_label.setText(f"{target_name}\n只验证目标，不会发送消息")
+        self.continue_button.hide()
+        self.retry_button.hide()
         self.postpone_button.hide()
         self.details_button.hide()
         self._move_to_anchor_center()
@@ -152,6 +178,7 @@ class SendOverlay(QWidget):
         self.continue_button.setAccessibleName("继续发送")
         self.postpone_button.setText("稍后 10 分钟")
         self.continue_button.show()
+        self.retry_button.hide()
         self.postpone_button.show()
         self.details_button.hide()
         self._move_to_anchor_center()
@@ -169,6 +196,7 @@ class SendOverlay(QWidget):
         self._set_copy("发送完成", "可以继续操作")
         self.progress_label.setText("")
         self.continue_button.hide()
+        self.retry_button.hide()
         self.postpone_button.hide()
         self.details_button.hide()
         self._move_to_anchor_center()
@@ -184,6 +212,7 @@ class SendOverlay(QWidget):
         self._set_copy("需要处理", self._compact_detail(detail), detail)
         self.progress_label.setText("请打开主界面查看")
         self.continue_button.hide()
+        self.retry_button.hide()
         self.postpone_button.setText("稍后处理")
         self.postpone_button.show()
         self.details_button.show()
@@ -204,6 +233,7 @@ class SendOverlay(QWidget):
         self.continue_button.setAccessibleName("确认微信已重试成功")
         self.postpone_button.setText("稍后处理")
         self.continue_button.show()
+        self.retry_button.show()
         self.postpone_button.show()
         self.details_button.show()
         self._move_to_anchor_center()

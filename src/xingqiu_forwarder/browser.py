@@ -13,6 +13,15 @@ from bs4 import BeautifulSoup, Tag
 from .file_names import safe_windows_filename
 from .models import PostComment, PostPayload
 from .paths import AppPaths, installation_root
+from .topic_reader import (
+    CliTopicAdapter,
+    TopicCandidate,
+    TopicFile,
+    TopicReader,
+    TopicSnapshot,
+    TopicScope,
+    WebTopicAdapter,
+)
 
 
 GROUP_URL = "https://wx.zsxq.com/group/{group_id}"
@@ -44,22 +53,8 @@ class WebIdentity:
     name: str
 
 
-@dataclass(frozen=True)
-class SourceFile:
-    file_id: str
-    name: str
-    size: int = 0
-
-    def to_dict(self) -> dict[str, str | int]:
-        return {"file_id": self.file_id, "name": self.name, "size": self.size}
-
-
-@dataclass(frozen=True)
-class ExtractedPost:
-    payload: PostPayload
-    image_urls: tuple[str, ...]
-    unsupported_attachments: tuple[str, ...]
-    pdf_files: tuple[SourceFile, ...] = ()
+SourceFile = TopicFile
+ExtractedPost = TopicSnapshot
 
 
 T = TypeVar("T")
@@ -205,24 +200,31 @@ class KnowledgePlanetBrowser:
             finally:
                 context.close()
 
-    def fetch_owner_posts(
+    def discover_owner_topics(
         self,
         group_id: str,
         group_name: str,
         owner_id: str,
         owner_name: str,
         limit: int = 30,
+    ) -> tuple[TopicCandidate, ...]:
+        scope = TopicScope(group_id, group_name, owner_id, owner_name)
+        cli_adapter = None if self.cli is None else CliTopicAdapter(self.cli)
+        reader = TopicReader(
+            cli=cli_adapter,
+            web=WebTopicAdapter(self._fetch_owner_posts_from_web),
+        )
+        return reader.discover(scope, limit=limit)
+
+    def _fetch_owner_posts_from_web(
+        self,
+        *,
+        group_id: str,
+        group_name: str,
+        owner_id: str,
+        owner_name: str,
+        limit: int,
     ) -> list[ExtractedPost]:
-        if self.cli is not None:
-            topics = self.cli.owner_topics(group_id, owner_id, limit=limit)
-            return self.extract_recent_owner_posts_from_cli(
-                topics,
-                group_id=group_id,
-                group_name=group_name,
-                owner_id=owner_id,
-                owner_name=owner_name,
-                limit=limit,
-            )
         self.configure_browser_runtime()
         from playwright.sync_api import sync_playwright
 
@@ -267,7 +269,7 @@ class KnowledgePlanetBrowser:
                 context.close()
 
     @staticmethod
-    def extract_recent_owner_posts_from_cli(
+    def _normalize_cli_snapshot_topics(
         topics: Sequence[dict[str, Any]],
         *,
         group_id: str,
@@ -361,8 +363,23 @@ class KnowledgePlanetBrowser:
                     return nested
         return ""
 
-    def fetch_post_snapshot(self, post: ExtractedPost) -> ExtractedPost:
-        """Fetch the article again at send time and include the complete visible comment tree."""
+    def read_topic_snapshot(self, candidate: TopicCandidate) -> TopicSnapshot:
+        """Read complete send content through the shared source-selection seam."""
+        cli_adapter = (
+            None
+            if self.cli is None
+            else CliTopicAdapter(
+                self.cli,
+                self._fetch_post_snapshot_from_cli,
+            )
+        )
+        web_adapter = WebTopicAdapter(
+            self._fetch_owner_posts_from_web,
+            self._fetch_post_snapshot_from_web,
+        )
+        return TopicReader(cli=cli_adapter, web=web_adapter).read_snapshot(candidate)
+
+    def _fetch_post_snapshot_from_web(self, candidate: TopicCandidate) -> ExtractedPost:
         self.configure_browser_runtime()
         from playwright.sync_api import sync_playwright
 
@@ -376,15 +393,164 @@ class KnowledgePlanetBrowser:
             )
             try:
                 page = context.pages[0] if context.pages else context.new_page()
-                page.goto(post.payload.source_url, wait_until="domcontentloaded")
+                page.goto(self._topic_url(candidate), wait_until="domcontentloaded")
                 try:
                     page.locator("app-topic").first.wait_for(state="attached", timeout=20_000)
                 except Exception as error:
-                    raise self._group_access_error(page) from error
+                    try:
+                        visible_text = page.locator("body").inner_text(timeout=3_000)
+                    except Exception:
+                        visible_text = ""
+                    if not self._looks_like_topic_detail_page(
+                        page.url,
+                        visible_text,
+                        candidate,
+                    ):
+                        raise self._group_access_error(page) from error
                 self._expand_all_comments(page)
-                return self.extract_post_snapshot_from_html(page.content(), post)
+                return self.extract_post_snapshot_from_html(page.content(), candidate)
             finally:
                 context.close()
+
+    def _fetch_post_snapshot_from_cli(self, candidate: TopicCandidate) -> ExtractedPost:
+        topic = self.cli.topic_info(candidate.topic_id)
+        topic.setdefault("topic_id", candidate.topic_id)
+        topic.setdefault(
+            "owner",
+            {
+                "user_id": candidate.scope.owner_id,
+                "name": candidate.scope.owner_name,
+            },
+        )
+        if not (topic.get("content") or topic.get("text") or topic.get("title")):
+            raise BrowserExtractionError("知识星球主题详情缺少完整正文")
+        converted = self._normalize_cli_snapshot_topics(
+            [topic],
+            group_id=candidate.scope.planet_id,
+            group_name=candidate.scope.planet_name,
+            owner_id=candidate.scope.owner_id,
+            owner_name=candidate.scope.owner_name,
+            limit=1,
+        )
+        if not converted:
+            raise BrowserExtractionError("知识星球主题详情无法识别")
+        latest = converted[0]
+        comments = self._comments_from_cli(
+            self.cli.topic_comments(candidate.topic_id)
+        )
+        comment_images = [
+            url
+            for comment in comments
+            for url in comment.image_urls
+        ]
+        all_images = list(dict.fromkeys((*latest.image_urls, *comment_images)))
+        payload = replace(
+            latest.payload,
+            source_images=all_images,
+            comments=comments,
+        )
+        return ExtractedPost(
+            payload=payload,
+            image_urls=tuple(all_images),
+            unsupported_attachments=latest.unsupported_attachments,
+            pdf_files=latest.pdf_files,
+        )
+
+    @staticmethod
+    def _looks_like_topic_detail_page(
+        url: str,
+        visible_text: str,
+        candidate: TopicCandidate,
+    ) -> bool:
+        if "/topic/" not in urlparse(url).path.casefold():
+            return False
+        if KnowledgePlanetBrowser.classify_group_access(url, visible_text) in {
+            "login",
+            "membership",
+        }:
+            return False
+        body = visible_text.strip()
+        if not body:
+            return False
+        candidates = [
+            line.strip()
+            for line in candidate.summary.splitlines()
+            if len(line.strip()) >= 6
+        ]
+        return any(candidate in body for candidate in candidates[:3])
+
+    @staticmethod
+    def _comments_from_cli(values: Sequence[dict[str, Any]]) -> list[PostComment]:
+        comments: list[PostComment] = []
+        seen: set[str] = set()
+
+        def append_comment(item: dict[str, Any], depth: int) -> None:
+            text = str(item.get("text") or item.get("content") or "").strip()
+            identifier = str(item.get("comment_id") or item.get("id") or "")
+            identity = identifier or hashlib.sha256(
+                f"{depth}:{text}".encode("utf-8")
+            ).hexdigest()
+            if identity in seen:
+                return
+            seen.add(identity)
+            author = KnowledgePlanetBrowser._cli_person(item)
+            replied = item.get("replied_comment")
+            if not isinstance(replied, dict):
+                replied = item.get("reply_to_comment")
+            replied = replied if isinstance(replied, dict) else {}
+            replied_author = KnowledgePlanetBrowser._cli_person(replied)
+            reply_to = str(item.get("reply_to") or replied_author.get("name") or "")
+            quote = str(replied.get("text") or replied.get("content") or "").strip()
+            image_urls = tuple(
+                value
+                for value in (
+                    KnowledgePlanetBrowser._cli_image_url(image)
+                    for image in (item.get("images") or [])
+                )
+                if value
+            )
+            attachments: list[dict[str, str]] = []
+            for value in item.get("files") or []:
+                if not isinstance(value, dict):
+                    continue
+                name = str(value.get("name") or value.get("file_name") or "")
+                kind = str(value.get("type") or Path(name).suffix.lstrip(".") or "file")
+                attachments.append({"name": name, "type": kind})
+            if text or identifier:
+                comments.append(
+                    PostComment(
+                        comment_id=identifier or f"comment-{len(comments) + 1}",
+                        author_name=str(author.get("name") or "匿名用户"),
+                        published_at=str(
+                            item.get("create_time") or item.get("created_at") or ""
+                        ),
+                        text=text,
+                        depth=max(0, depth),
+                        reply_to=reply_to,
+                        quote=quote,
+                        image_urls=image_urls,
+                        attachments=tuple(attachments),
+                    )
+                )
+            for key in ("replies", "children", "comments"):
+                children = item.get(key)
+                if isinstance(children, list):
+                    for child in children:
+                        if isinstance(child, dict):
+                            append_comment(child, depth + 1)
+
+        for value in values:
+            if isinstance(value, dict):
+                append_comment(value, 0)
+        return comments
+
+    @staticmethod
+    def _cli_person(value: dict[str, Any]) -> dict[str, Any]:
+        for key in ("owner", "user", "author"):
+            candidate = value.get(key)
+            if isinstance(candidate, dict):
+                return candidate
+        return {}
 
     @staticmethod
     def _expand_all_comments(page, max_rounds: int = 40) -> None:
@@ -435,12 +601,14 @@ class KnowledgePlanetBrowser:
     @staticmethod
     def extract_post_snapshot_from_html(
         html: str,
-        fallback: ExtractedPost,
+        candidate: TopicCandidate,
     ) -> ExtractedPost:
         soup = BeautifulSoup(html, "html.parser")
         topic = soup.select_one("app-topic") or soup
         content = topic.select_one(".talk-content-container")
-        body = content.get_text("\n", strip=True) if content else fallback.payload.text
+        body = content.get_text("\n", strip=True) if content else ""
+        if not body:
+            raise BrowserExtractionError("知识星球主题详情缺少完整正文")
         comments: list[PostComment] = []
         comment_images: list[str] = []
         seen: set[str] = set()
@@ -533,18 +701,36 @@ class KnowledgePlanetBrowser:
                     attachments=tuple(attachments),
                 )
             )
-        all_images = list(dict.fromkeys((*fallback.image_urls, *comment_images)))
-        payload = replace(
-            fallback.payload,
+        body_images = [
+            str(image.get("src") or "").strip()
+            for image in content.select("img[src]")
+            if str(image.get("src") or "").strip()
+        ] if content else []
+        all_images = list(dict.fromkeys((*body_images, *comment_images)))
+        payload = PostPayload(
+            topic_id=candidate.topic_id,
+            planet_id=candidate.scope.planet_id,
+            planet_name=candidate.scope.planet_name,
+            owner_id=candidate.scope.owner_id,
+            owner_name=candidate.scope.owner_name,
+            published_at=candidate.published_at,
             text=body,
+            source_url=KnowledgePlanetBrowser._topic_url(candidate),
             source_images=all_images,
             comments=comments,
         )
         return ExtractedPost(
             payload=payload,
             image_urls=tuple(all_images),
-            unsupported_attachments=fallback.unsupported_attachments,
-            pdf_files=fallback.pdf_files,
+            unsupported_attachments=(),
+            pdf_files=(),
+        )
+
+    @staticmethod
+    def _topic_url(candidate: TopicCandidate) -> str:
+        return TOPIC_URL.format(
+            group_id=candidate.scope.planet_id,
+            topic_id=candidate.topic_id,
         )
 
     @staticmethod
@@ -560,6 +746,9 @@ class KnowledgePlanetBrowser:
         posts: Iterable[ExtractedPost],
         destination_root: Path,
     ) -> dict[str, list[Path]]:
+        posts = list(posts)
+        if not any(post.image_urls for post in posts):
+            return {post.payload.topic_id: [] for post in posts}
         self.configure_browser_runtime()
         from playwright.sync_api import sync_playwright
 
@@ -588,6 +777,9 @@ class KnowledgePlanetBrowser:
         posts: Iterable[ExtractedPost],
         destination_root: Path,
     ) -> dict[str, list[Path]]:
+        posts = list(posts)
+        if not any(post.pdf_files for post in posts):
+            return {post.payload.topic_id: [] for post in posts}
         self.configure_browser_runtime()
         from playwright.sync_api import sync_playwright
 

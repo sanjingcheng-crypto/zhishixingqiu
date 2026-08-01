@@ -38,7 +38,7 @@ from PySide6.QtWidgets import (
 
 from ..app_context import AppContext
 from ..article_cache import OwnerPostsResult, load_owner_posts_cache
-from ..browser import BrowserMembershipRequired, ExtractedPost, KnowledgePlanetBrowser
+from ..browser import BrowserMembershipRequired, KnowledgePlanetBrowser
 from ..diagnostics import export_diagnostics
 from ..models import (
     DeliveryState,
@@ -57,6 +57,12 @@ from ..target_group_config import (
     read_target_group_file,
     write_target_group_folder,
 )
+from ..monitor_activation import (
+    MonitorActivationError,
+    MonitorActivationService,
+    MonitorIntervalService,
+)
+from ..topic_reader import TopicCandidate
 from ..version import APP_NAME, BUILD_EXPIRES_ON, VERSION
 from .browser_workers import BrowserLoginThread, UnifiedLoginResult, UnifiedLoginThread
 from .manual_send_worker import ManualLatestThread
@@ -81,7 +87,7 @@ class MainWindow(QWidget):
         self.group_validation_thread: GroupValidationThread | None = None
         self.group_import_thread: GroupImportThread | None = None
         self.group_import_outcome = ""
-        self.owner_posts: dict[str, ExtractedPost] = {}
+        self.owner_posts: dict[str, TopicCandidate] = {}
         self.monitor_start_pending = False
         self.manual_send_pending = False
         self.manual_pending_topic_id: str | None = None
@@ -207,6 +213,9 @@ class MainWindow(QWidget):
             remaining_ms = max(0, int((deadline - time.monotonic()) * 1000))
             if thread.wait(remaining_ms):
                 continue
+            if getattr(thread, "cooperative_cancellation", False):
+                thread.wait()
+                continue
             # Terminal shutdown fallback: leaving a live QThread to Qt's object
             # destruction aborts the whole process and can leave SQLite WAL files dirty.
             thread.terminate()
@@ -296,14 +305,10 @@ class MainWindow(QWidget):
         self.monitor_button.setObjectName("primaryButton")
         self.monitor_button.setToolTip("启动或暂停自动监控")
         self.monitor_button.clicked.connect(self._toggle_monitor)
-        self.send_latest_button = QPushButton("发送最新一篇到目标")
-        self.send_latest_button.setToolTip("读取当前星主最新一篇帖子并在确认后发送")
-        self.send_latest_button.clicked.connect(self._send_latest_to_groups)
         refresh = QPushButton("刷新状态")
         refresh.setToolTip("刷新配置和发送记录 (Ctrl+R)")
         refresh.clicked.connect(self.refresh_all)
         actions.addWidget(self.monitor_button)
-        actions.addWidget(self.send_latest_button)
         actions.addWidget(refresh)
         hero_layout.addLayout(actions)
         layout.addWidget(hero)
@@ -471,8 +476,7 @@ class MainWindow(QWidget):
         articles_hint = QLabel("仅显示星主原贴；无标题时取正文首行。")
         articles_hint.setObjectName("hintText")
         articles_hint.setWordWrap(True)
-        self.preview_selected_article_button = QPushButton("生成本地预览")
-        self.preview_selected_article_button.setToolTip("在本机预览最终发送内容，不会发送到微信")
+        self.preview_selected_article_button = QPushButton("预览内容（可发送）")
         self.preview_selected_article_button.setEnabled(False)
         self.preview_selected_article_button.clicked.connect(self._preview_selected_article)
         articles_footer.addWidget(articles_hint)
@@ -793,14 +797,30 @@ class MainWindow(QWidget):
         list_routes = getattr(self.context.storage, "list_forward_routes", None)
         routes = list_routes() if callable(list_routes) else []
         targets = self.context.storage.list_wechat_targets()
-        planet_name = f"{len(planets)} 个" if planets else "尚未配置"
-        owner_name = "、".join(item.owner_name for item in planets[:3]) or "尚未配置"
-        if len(planets) > 3:
-            owner_name += f" 等 {len(planets)} 位"
+        active_planet_ids = {
+            route.planet_id
+            for route in routes
+            if route.enabled
+            and route.validation_status is ValidationStatus.VALID
+            and route.duplicate_of_route_id is None
+        }
+        active_planets = [
+            planet for planet in planets if planet.planet_id in active_planet_ids
+        ]
+        planet_name = f"{len(active_planets)} 个" if active_planets else "尚未配置"
+        owner_name = (
+            "、".join(item.owner_name for item in active_planets[:3]) or "尚未配置"
+        )
+        if len(active_planets) > 3:
+            owner_name += f" 等 {len(active_planets)} 位"
         self.planet_summary.setText(planet_name)
-        self.planet_summary.setToolTip("、".join(item.planet_name for item in planets))
+        self.planet_summary.setToolTip(
+            "、".join(item.planet_name for item in active_planets)
+        )
         self.owner_summary.setText(owner_name)
-        self.owner_summary.setToolTip("、".join(item.owner_name for item in planets))
+        self.owner_summary.setToolTip(
+            "、".join(item.owner_name for item in active_planets)
+        )
         groups = self.context.storage.list_target_groups()
         self.group_summary.setText(f"{len(targets)} 个 · {len(routes)} 条规则")
         self.group_count_label.setText(
@@ -896,7 +916,6 @@ class MainWindow(QWidget):
             if enabled or basic_ready
             else "请按“首次配置”中的步骤完成预览和测试发送"
         )
-        self.send_latest_button.setEnabled(basic_ready and not self.send_controller.is_busy())
         self._set_status("运行中" if enabled else "已暂停")
         self._refresh_account_status()
         self._refresh_readiness(routes)
@@ -1057,13 +1076,7 @@ class MainWindow(QWidget):
             self._toggle_monitor()
 
     def _update_group_actions(self, *_args) -> None:
-        row = self.group_list.currentRow()
-        editable = self.group_import_thread is None and self.group_validation_thread is None
-        self.remove_group_button.setEnabled(row >= 0 and editable)
-        self.move_group_up_button.setEnabled(row > 0 and editable)
-        self.move_group_down_button.setEnabled(
-            0 <= row < self.group_list.count() - 1 and editable
-        )
+        self._update_route_actions()
 
     def _move_group(self, offset: int) -> None:
         row = self.group_list.currentRow()
@@ -1202,10 +1215,10 @@ class MainWindow(QWidget):
 
     def _display_owner_posts(
         self,
-        posts: list[ExtractedPost],
+        posts: list[TopicCandidate],
         status: str,
     ) -> None:
-        self.owner_posts = {post.payload.topic_id: post for post in posts}
+        self.owner_posts = {post.topic_id: post for post in posts}
         self.article_table.setRowCount(0)
         candidates = {
             str(item["topic_id"]): item
@@ -1214,14 +1227,14 @@ class MainWindow(QWidget):
         for post in posts:
             row = self.article_table.rowCount()
             self.article_table.insertRow(row)
-            published = QTableWidgetItem(self._display_published_at(post.payload.published_at))
-            published.setData(Qt.UserRole, post.payload.topic_id)
-            parsed = DetectionPipeline._parse_published_at(post.payload.published_at)
+            published = QTableWidgetItem(self._display_published_at(post.published_at))
+            published.setData(Qt.UserRole, post.topic_id)
+            parsed = DetectionPipeline._parse_published_at(post.published_at)
             expected = "—" if parsed is None else self._display_datetime(parsed + timedelta(minutes=10))
             route_count = len(
-                self.context.storage.enabled_routes_for_planet(post.payload.planet_id)
+                self.context.storage.enabled_routes_for_planet(post.scope.planet_id)
             )
-            candidate = candidates.get(post.payload.topic_id)
+            candidate = candidates.get(post.topic_id)
             candidate_status = {
                 "waiting": "等待发布满 10 分钟",
                 "retry": "评论抓取重试中",
@@ -1235,11 +1248,11 @@ class MainWindow(QWidget):
                 if candidate_status
                 else self._article_title(post)
             )
-            title.setToolTip(post.payload.text.strip() or "（无文字正文）")
-            planet_item = QTableWidgetItem(post.payload.planet_name)
-            planet_item.setData(Qt.UserRole, post.payload.topic_id)
+            title.setToolTip(post.summary.strip() or "（无文字摘要）")
+            planet_item = QTableWidgetItem(post.scope.planet_name)
+            planet_item.setData(Qt.UserRole, post.topic_id)
             self.article_table.setItem(row, 0, planet_item)
-            self.article_table.setItem(row, 1, QTableWidgetItem(post.payload.owner_name))
+            self.article_table.setItem(row, 1, QTableWidgetItem(post.scope.owner_name))
             self.article_table.setItem(row, 2, published)
             self.article_table.setItem(row, 3, QTableWidgetItem(expected))
             self.article_table.setItem(row, 4, QTableWidgetItem(str(route_count)))
@@ -1274,16 +1287,13 @@ class MainWindow(QWidget):
         self.preview_selected_article_button.setEnabled(has_selection and idle)
 
     @staticmethod
-    def _article_title(post: ExtractedPost) -> str:
+    def _article_title(post: TopicCandidate) -> str:
         first_line = next(
-            (line.strip() for line in post.payload.text.splitlines() if line.strip()),
+            (line.strip() for line in post.summary.splitlines() if line.strip()),
             "",
         )
         if not first_line:
-            if post.pdf_files:
-                first_name = post.pdf_files[0].name
-                return first_name if len(first_name) <= 48 else first_name[:48] + "…"
-            return "图片帖子" if post.image_urls else "无文字正文"
+            return "无文字摘要"
         return first_line if len(first_line) <= 48 else first_line[:48] + "…"
 
     @staticmethod
@@ -1327,25 +1337,7 @@ class MainWindow(QWidget):
             self.context.storage.set_setting("monitor_enabled", False)
             self.refresh_all()
             return
-        required = ("planet_id", "planet_name", "owner_id", "owner_name")
-        if not all(self.context.storage.get_setting(key) for key in required):
-            QMessageBox.warning(self, "配置不完整", "请先选择知识星球并确认星主。")
-            return
-        if not any(
-            route.enabled for route in self.context.storage.list_forward_routes()
-        ):
-            QMessageBox.warning(self, "配置不完整", "请至少添加一条已启用的转发规则。")
-            return
-        if int(self.context.storage.get_setting("onboarding_version", 0) or 0) >= 2:
-            if not self.context.storage.get_setting("test_send_completed_at", ""):
-                QMessageBox.warning(self, "尚未测试微信", "请先向文件传输助手发送测试图。")
-                self.tabs.setCurrentIndex(2)
-                return
-        skill_user_id = str(self.context.storage.get_setting("skill_user_id", ""))
         web_user_id = str(self.context.storage.get_setting("web_user_id", ""))
-        if not skill_user_id:
-            QMessageBox.warning(self, "尚未登录知识星球", "请先点击“登录知识星球”完成账号登录和授权。")
-            return
         if not web_user_id:
             self.monitor_start_pending = True
             self.monitor_button.setEnabled(False)
@@ -1353,13 +1345,7 @@ class MainWindow(QWidget):
             self.tabs.setCurrentIndex(1)
             self._start_unified_login()
             return
-        if skill_user_id != web_user_id:
-            QMessageBox.critical(self, "知识星球账号不一致", "知识星球授权与网页登录不是同一个账号，不能启动监控。")
-            return
         self._enable_monitor()
-
-    def _send_latest_to_groups(self) -> None:
-        self._request_manual_send(None)
 
     def _preview_selected_article(self) -> None:
         selected = self.article_table.selectedItems()
@@ -1401,7 +1387,6 @@ class MainWindow(QWidget):
         if not web_user_id:
             self.manual_send_pending = True
             self.manual_pending_topic_id = topic_id
-            self.send_latest_button.setEnabled(False)
             self._set_status("正在验证知识星球访问权限")
             self.tabs.setCurrentIndex(1)
             self._start_unified_login()
@@ -1416,17 +1401,14 @@ class MainWindow(QWidget):
         topic_id: str | None = None,
         *,
         preview_only: bool = False,
-        selected_post: ExtractedPost | None = None,
+        selected_post: TopicCandidate | None = None,
     ) -> None:
         if self.manual_latest_thread is not None:
             return
         self.manual_preview_only = preview_only
-        self.send_latest_button.setEnabled(False)
         self.preview_selected_article_button.setEnabled(False)
         if preview_only:
             self.preview_selected_article_button.setText("正在生成预览…")
-        else:
-            self.send_latest_button.setText("正在读取文章…")
         self._set_status("正在读取并准备文章内容")
         self.manual_latest_thread = ManualLatestThread(
             self.context,
@@ -1533,9 +1515,7 @@ class MainWindow(QWidget):
         )
 
     def _manual_latest_finished(self) -> None:
-        self.send_latest_button.setEnabled(True)
-        self.send_latest_button.setText("发送最新一篇到目标")
-        self.preview_selected_article_button.setText("生成本地预览")
+        self.preview_selected_article_button.setText("预览内容（可发送）")
         if self.manual_latest_thread:
             self.manual_latest_thread.deleteLater()
         self.manual_latest_thread = None
@@ -1656,100 +1636,14 @@ class MainWindow(QWidget):
                     parent.rmdir()
 
     def _enable_monitor(self) -> None:
-        list_routes = getattr(self.context.storage, "list_forward_routes", None)
-        routes = list_routes() if callable(list_routes) else []
-        duplicates = [route for route in routes if route.duplicate_of_route_id]
-        if duplicates:
-            QMessageBox.warning(
-                self,
-                "存在重复规则",
-                "请先在“转发规则”页处理标红的重复规则，再开始监控。",
-            )
-            return
-        enabled_routes = [route for route in routes if route.enabled]
-        if enabled_routes:
-            planets = {
-                planet.planet_id: planet
-                for planet in self.context.storage.list_monitored_planets()
-            }
-            for planet_id in dict.fromkeys(route.planet_id for route in enabled_routes):
-                planet = planets[planet_id]
-                if planet.baseline_topic_ids:
-                    continue
-                try:
-                    observed = self.context.zsxq.owner_topic_ids(
-                        planet.planet_id, planet.owner_id
-                    )
-                except Exception as error:
-                    QMessageBox.critical(
-                        self,
-                        "无法建立监控基线",
-                        f"暂时无法读取“{planet.planet_name}”的星主最新主题，监控尚未启动。\n\n{error}",
-                    )
-                    return
-                self.context.storage.set_planet_baseline(
-                    planet.planet_id, observed, enabled=True
-                )
-            self.context.storage.set_setting("monitor_enabled", True)
-            self.context.storage.set_setting("onboarding_completed", True)
-            try:
-                WindowsTaskScheduler().install(
-                    int(self.context.storage.get_setting("skill_interval", 2)),
-                    int(self.context.storage.get_setting("browser_interval", 1)),
-                )
-            except Exception as error:
-                self.context.storage.set_setting("monitor_enabled", False)
-                QMessageBox.critical(self, "任务计划创建失败", str(error))
-            self.refresh_all()
-            return
-        if self.context.storage.get_setting("owner_topic_baseline", None) is None:
-            group_id = str(self.context.storage.get_setting("planet_id", ""))
-            owner_id = str(self.context.storage.get_setting("owner_id", ""))
-            try:
-                observed = self.context.zsxq.owner_topic_ids(group_id, owner_id)
-            except Exception as error:
-                QMessageBox.critical(
-                    self,
-                    "无法建立监控基线",
-                    f"暂时无法读取星主最新主题，监控尚未启动。\n\n{error}",
-                )
-                return
-            known = [
-                str(value)
-                for value in self.context.storage.get_setting("known_topic_ids", [])
-            ]
-            self.context.storage.set_setting("owner_topic_baseline", observed)
-            self.context.storage.set_setting("owner_topic_observed", observed)
-            self.context.storage.set_setting(
-                "owner_topic_observed_scope",
-                {
-                    "account_id": str(
-                        self.context.storage.get_setting("skill_user_id", "")
-                    ),
-                    "group_id": group_id,
-                    "owner_id": owner_id,
-                    "topic_ids": observed,
-                    "at": datetime.now().astimezone().isoformat(timespec="seconds"),
-                },
-            )
-            self.context.storage.set_setting(
-                "known_topic_ids",
-                (
-                    known
-                    + [topic_id for topic_id in observed if topic_id not in known]
-                )[-500:],
-            )
-            self.context.storage.set_setting("known_topic_baseline_initialized", True)
-        self.context.storage.set_setting("monitor_enabled", True)
-        self.context.storage.set_setting("onboarding_completed", True)
+        source = KnowledgePlanetBrowser(self.context.paths, cli=self.context.zsxq)
+        scheduler = WindowsTaskScheduler()
         try:
-            WindowsTaskScheduler().install(
-                int(self.context.storage.get_setting("skill_interval", 2)),
-                int(self.context.storage.get_setting("browser_interval", 1)),
-            )
-        except Exception as error:
-            self.context.storage.set_setting("monitor_enabled", False)
-            QMessageBox.critical(self, "任务计划创建失败", str(error))
+            MonitorActivationService(
+                self.context.storage, source, scheduler
+            ).activate()
+        except MonitorActivationError as error:
+            QMessageBox.critical(self, "监控启动失败", str(error))
         self.refresh_all()
 
     def _load_planets(self) -> None:
@@ -1919,9 +1813,7 @@ class MainWindow(QWidget):
         self.account_switch_previous_user_name = str(
             self.context.storage.get_setting("skill_user_name", "")
         )
-        self._clear_account_selection()
         self.account_switch_pending = True
-        self.refresh_all()
         self._start_unified_login(switch_account=True)
 
     def _clear_account_selection(self) -> None:
@@ -2008,6 +1900,8 @@ class MainWindow(QWidget):
         switched = self.account_switch_pending
         self.account_switch_pending = False
         skill_identity = result.skill_identity
+        if switched:
+            self._clear_account_selection()
         self.context.storage.set_setting("skill_user_id", skill_identity.user_id)
         self.context.storage.set_setting("skill_user_name", skill_identity.name)
         if result.web_identity is None:
@@ -2080,7 +1974,6 @@ class MainWindow(QWidget):
         self.account_button.setText("等待重新登录…")
         self.switch_account_button.setEnabled(False)
         self.monitor_button.setEnabled(False)
-        self.send_latest_button.setEnabled(False)
         self._set_account_status("正在打开知识星球，请重新登录正确账号…")
         self.browser_login_thread = BrowserLoginThread(
             KnowledgePlanetBrowser(self.context.paths),
@@ -2113,7 +2006,6 @@ class MainWindow(QWidget):
         self.account_button.setEnabled(True)
         self.switch_account_button.setEnabled(True)
         self.monitor_button.setEnabled(True)
-        self.send_latest_button.setEnabled(True)
         skill_user_id = str(self.context.storage.get_setting("skill_user_id", ""))
         web_user_id = str(self.context.storage.get_setting("web_user_id", ""))
         if self.monitor_start_pending and skill_user_id and web_user_id == skill_user_id:
@@ -2240,11 +2132,19 @@ class MainWindow(QWidget):
         self._start_route_validation(str(planet_id), name)
 
     def _start_route_validation(self, planet_id: str, name: str) -> None:
+        if self.send_controller.is_busy():
+            QMessageBox.warning(
+                self,
+                "当前正在发送",
+                "请等待当前发送任务完成后再验证规则。",
+            )
+            return
         self.pending_route_planet_id = str(planet_id)
         self.group_name.setEnabled(False)
         self.route_planet_combo.setEnabled(False)
         self.add_group_button.setText("取消验证")
         self.group_file_status.setText(f"正在微信中验证“{name}”；验证不会发送消息。")
+        self.send_controller.overlay.show_automation(name)
         self.group_validation_thread = GroupValidationThread(self.context.wechat, name)
         self.group_validation_thread.succeeded_details.connect(
             self._route_validation_succeeded
@@ -2265,6 +2165,7 @@ class MainWindow(QWidget):
         self._start_route_validation(route.planet_id, route.target_name)
 
     def _route_validation_succeeded(self, validation) -> None:
+        self.send_controller.overlay.hide()
         self._activate_main_window()
         try:
             if self.pending_existing_route_id:
@@ -2476,6 +2377,8 @@ class MainWindow(QWidget):
         self.group_file_status.setToolTip(detail)
 
     def _group_import_succeeded(self, names: list[str]) -> None:
+        if self.group_import_outcome != "running":
+            return
         try:
             self.context.storage.replace_target_groups(names)
             self.context.storage.set_setting("real_send_confirmation_signature", "")
@@ -2493,6 +2396,8 @@ class MainWindow(QWidget):
         self.refresh_all()
 
     def _group_import_failed(self, detail: str) -> None:
+        if self.group_import_outcome != "running":
+            return
         self.group_import_outcome = "failed"
         self.group_file_status.setText("导入失败；当前目标群列表没有改变。")
         QMessageBox.critical(self, "群配置验证失败", detail)
@@ -2506,7 +2411,7 @@ class MainWindow(QWidget):
         if self.group_import_outcome == "cancelled":
             self.group_file_status.setText("导入已取消；当前目标群列表没有改变。")
         elif self.group_import_outcome == "timeout":
-            self.group_file_status.setText("验证超时并已停止等待；当前目标群列表没有改变。")
+            self.group_file_status.setText("验证超时；作业已在安全检查点取消，当前目标群列表没有改变。")
         self.refresh_all()
 
     def _group_import_timed_out(self) -> None:
@@ -2520,7 +2425,7 @@ class MainWindow(QWidget):
         QMessageBox.warning(
             self,
             "群配置验证超时",
-            "批量验证超过 2 分钟，已停止等待。当前目标群列表没有改变。",
+            "批量验证超过 2 分钟，已请求取消；应用会等待作业在安全检查点结束，当前目标群列表不会改变。",
         )
 
     def _add_group(self) -> None:
@@ -2554,11 +2459,13 @@ class MainWindow(QWidget):
         self.refresh_all()
 
     def _group_validation_failed(self, detail: str) -> None:
+        self.send_controller.overlay.hide()
         self._activate_main_window()
         QMessageBox.critical(self, "微信目标验证失败", detail)
 
     def _group_validation_finished(self) -> None:
         self.group_validation_timeout.stop()
+        self.send_controller.overlay.hide()
         if self.group_validation_thread:
             self.group_validation_thread.deleteLater()
         self.group_validation_thread = None
@@ -2642,10 +2549,13 @@ class MainWindow(QWidget):
         self._sync_default_group_config()
 
     def _save_intervals(self) -> None:
-        self.context.storage.set_setting("skill_interval", self.skill_interval.value())
-        self.context.storage.set_setting("browser_interval", self.browser_interval.value())
-        if self.context.storage.get_setting("monitor_enabled", False):
-            WindowsTaskScheduler().install(self.skill_interval.value(), self.browser_interval.value())
+        try:
+            MonitorIntervalService(
+                self.context.storage, WindowsTaskScheduler()
+            ).update(self.skill_interval.value(), self.browser_interval.value())
+        except MonitorActivationError as error:
+            QMessageBox.critical(self, "检测频率更新失败", str(error))
+            return
         QMessageBox.information(self, "已保存", "新的检测频率已生效。")
 
     def _refresh_records(self) -> None:

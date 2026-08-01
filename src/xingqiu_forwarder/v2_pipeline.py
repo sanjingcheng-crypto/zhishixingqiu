@@ -13,6 +13,7 @@ from .pipeline import PipelineResult, PreparedFile
 from .renderer import PostRenderer, RenderLimitError
 from .security import EncryptedFileVault
 from .storage import Storage
+from .topic_reader import TopicCandidate
 
 
 WAIT_AFTER_PUBLISH = timedelta(minutes=10)
@@ -70,16 +71,16 @@ class MultiPlanetPipeline:
             if not routes:
                 continue
             posts = self._fetch_planet(planet)
-            observed = [post.payload.topic_id for post in posts]
+            observed = [post.topic_id for post in posts]
             if not planet.baseline_topic_ids:
                 self.storage.set_planet_baseline(planet.planet_id, observed, enabled=True)
                 continue
             baseline = set(planet.baseline_topic_ids)
             for post in reversed(posts):
-                topic_id = post.payload.topic_id
+                topic_id = post.topic_id
                 if topic_id in baseline or self.storage.has_topic(topic_id):
                     continue
-                published = self._parse(post.payload.published_at) or current
+                published = self._parse(post.published_at) or current
                 route_ids = [
                     route.route_id
                     for route in routes
@@ -104,7 +105,7 @@ class MultiPlanetPipeline:
     def _process_due(self, current: datetime) -> tuple[int, int]:
         queued = 0
         attention = 0
-        posts_by_planet: dict[str, list[ExtractedPost]] = {}
+        posts_by_planet: dict[str, list[TopicCandidate]] = {}
         planets = {item.planet_id: item for item in self.storage.list_monitored_planets()}
         for candidate in self.storage.due_topic_candidates(
             current.isoformat(timespec="seconds")
@@ -138,7 +139,7 @@ class MultiPlanetPipeline:
                     (
                         item
                         for item in posts_by_planet[planet.planet_id]
-                        if item.payload.topic_id == str(candidate["topic_id"])
+                        if item.topic_id == str(candidate["topic_id"])
                     ),
                     None,
                 )
@@ -146,7 +147,7 @@ class MultiPlanetPipeline:
                     raise BrowserExtractionError(
                         "文章已删除、不可见，或已不在可验证的主题范围内"
                     )
-                snapshot = self.browser.fetch_post_snapshot(post)
+                snapshot = self.browser.read_topic_snapshot(post)
                 post_id = self._prepare_and_enqueue(
                     snapshot,
                     route_ids=route_ids,
@@ -176,6 +177,7 @@ class MultiPlanetPipeline:
                 post.payload,
                 f"原贴包含暂不支持的附件：{labels}",
             )
+        snapshot = self.storage.save_content_snapshot(post.payload)
         image_root = self.paths.temporary / "v2-source-images" / post.payload.topic_id
         pdf_root = self.paths.temporary / "v2-source-pdfs" / post.payload.topic_id
         try:
@@ -198,8 +200,8 @@ class MultiPlanetPipeline:
                 raise RenderLimitError("正文和评论超过 30 张图片，请预览后手动确认")
             if total_bytes > MAX_AUTO_BYTES:
                 raise RenderLimitError("正文、评论和 PDF 总计超过 100 MB，请预览后手动确认")
-            return self.storage.enqueue_post(
-                post.payload,
+            return self.storage.enqueue_content_snapshot(
+                snapshot.snapshot_id,
                 [
                     (str(page.encrypted_path), page.width, page.height)
                     for page in pages
@@ -258,14 +260,14 @@ class MultiPlanetPipeline:
         )
         return True
 
-    def _fetch_planet(self, planet: MonitoredPlanet) -> list[ExtractedPost]:
-        return self.browser.fetch_owner_posts(
+    def _fetch_planet(self, planet: MonitoredPlanet) -> list[TopicCandidate]:
+        return list(self.browser.discover_owner_topics(
             group_id=planet.planet_id,
             group_name=planet.planet_name,
             owner_id=planet.owner_id,
             owner_name=planet.owner_name,
             limit=30,
-        )
+        ))
 
     def _clear(self, path: Path) -> None:
         if not path.exists():
