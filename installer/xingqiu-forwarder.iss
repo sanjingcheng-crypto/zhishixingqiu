@@ -6,13 +6,13 @@
 #endif
 #define MyAppExeName "星球转发助手.exe"
 #ifndef MyAppVersion
-#define MyAppVersion "2.0.9"
+#define MyAppVersion "2.1.0"
 #endif
 #ifndef MyAppId
 #define MyAppId "{{8F72E68A-6A0C-49E7-860F-D105263134A2}"
 #endif
 #ifndef MyOutputBaseFilename
-#define MyOutputBaseFilename "xingqiu-forwarder-2.0.9-setup"
+#define MyOutputBaseFilename "xingqiu-forwarder-2.1.0-setup"
 #endif
 #ifndef MyAppMutex
 #define MyAppMutex "Local\XingqiuForwarderDesktop"
