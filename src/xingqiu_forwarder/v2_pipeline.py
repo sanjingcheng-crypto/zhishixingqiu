@@ -6,8 +6,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable, Sequence
 
-from .browser import BrowserExtractionError, ExtractedPost, KnowledgePlanetBrowser
-from .models import MonitoredPlanet
+from .browser import BrowserExtractionError, ExtractedPost, KnowledgePlanetBrowser, TOPIC_URL
+from .models import MonitoredPlanet, PostPayload
 from .paths import AppPaths
 from .pipeline import PipelineResult, PreparedFile
 from .renderer import PostRenderer, RenderLimitError
@@ -176,6 +176,7 @@ class MultiPlanetPipeline:
                 post.payload,
                 f"原贴包含暂不支持的附件：{labels}",
             )
+        snapshot = self.storage.save_content_snapshot(post.payload)
         image_root = self.paths.temporary / "v2-source-images" / post.payload.topic_id
         pdf_root = self.paths.temporary / "v2-source-pdfs" / post.payload.topic_id
         try:
@@ -198,8 +199,8 @@ class MultiPlanetPipeline:
                 raise RenderLimitError("正文和评论超过 30 张图片，请预览后手动确认")
             if total_bytes > MAX_AUTO_BYTES:
                 raise RenderLimitError("正文、评论和 PDF 总计超过 100 MB，请预览后手动确认")
-            return self.storage.enqueue_post(
-                post.payload,
+            return self.storage.enqueue_content_snapshot(
+                snapshot.snapshot_id,
                 [
                     (str(page.encrypted_path), page.width, page.height)
                     for page in pages
@@ -259,13 +260,33 @@ class MultiPlanetPipeline:
         return True
 
     def _fetch_planet(self, planet: MonitoredPlanet) -> list[ExtractedPost]:
-        return self.browser.fetch_owner_posts(
+        candidates = self.browser.discover_owner_topics(
             group_id=planet.planet_id,
             group_name=planet.planet_name,
             owner_id=planet.owner_id,
             owner_name=planet.owner_name,
             limit=30,
         )
+        return [
+            ExtractedPost(
+                PostPayload(
+                    topic_id=item.topic_id,
+                    planet_id=item.scope.planet_id,
+                    planet_name=item.scope.planet_name,
+                    owner_id=item.scope.owner_id,
+                    owner_name=item.scope.owner_name,
+                    published_at=item.published_at,
+                    text=item.summary,
+                    source_url=TOPIC_URL.format(
+                        group_id=item.scope.planet_id,
+                        topic_id=item.topic_id,
+                    ),
+                ),
+                (),
+                (),
+            )
+            for item in candidates
+        ]
 
     def _clear(self, path: Path) -> None:
         if not path.exists():

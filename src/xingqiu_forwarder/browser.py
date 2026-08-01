@@ -13,6 +13,13 @@ from bs4 import BeautifulSoup, Tag
 from .file_names import safe_windows_filename
 from .models import PostComment, PostPayload
 from .paths import AppPaths, installation_root
+from .topic_reader import (
+    CliTopicAdapter,
+    TopicCandidate,
+    TopicReader,
+    TopicScope,
+    WebTopicAdapter,
+)
 from .zsxq_cli import is_skill_permission_error
 
 
@@ -242,6 +249,22 @@ class KnowledgePlanetBrowser:
             owner_name=owner_name,
             limit=limit,
         )
+
+    def discover_owner_topics(
+        self,
+        group_id: str,
+        group_name: str,
+        owner_id: str,
+        owner_name: str,
+        limit: int = 30,
+    ) -> tuple[TopicCandidate, ...]:
+        scope = TopicScope(group_id, group_name, owner_id, owner_name)
+        cli_adapter = None if self.cli is None else CliTopicAdapter(self.cli)
+        reader = TopicReader(
+            cli=cli_adapter,
+            web=WebTopicAdapter(self._fetch_owner_posts_from_web),
+        )
+        return reader.discover(scope, limit=limit)
 
     def fetch_owner_topic_ids(
         self,

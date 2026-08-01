@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any, Iterator, Sequence
 
 from .models import (
+    ContentSnapshot,
     Delivery,
     DeliveryState,
     ForwardRoute,
@@ -111,6 +112,16 @@ CREATE TABLE IF NOT EXISTS topic_candidates (
     UNIQUE(planet_id, topic_id)
 );
 
+CREATE TABLE IF NOT EXISTS content_snapshots (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    planet_id TEXT NOT NULL,
+    source_topic_id TEXT NOT NULL,
+    content_hash TEXT NOT NULL,
+    payload BLOB NOT NULL,
+    captured_at TEXT NOT NULL,
+    UNIQUE(planet_id, source_topic_id, content_hash)
+);
+
 CREATE TABLE IF NOT EXISTS posts (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     topic_id TEXT NOT NULL UNIQUE,
@@ -123,6 +134,7 @@ CREATE TABLE IF NOT EXISTS posts (
     discovered_at TEXT NOT NULL,
     completed_at TEXT,
     last_error TEXT
+    ,snapshot_id INTEGER REFERENCES content_snapshots(id)
 );
 
 CREATE TABLE IF NOT EXISTS pages (
@@ -215,11 +227,34 @@ class Storage:
                 ("eligible_at", "TEXT"),
                 ("fetched_at", "TEXT"),
                 ("force_resend", "INTEGER NOT NULL DEFAULT 0"),
+                ("snapshot_id", "INTEGER"),
             ):
                 if column not in post_columns:
                     connection.execute(f"ALTER TABLE posts ADD COLUMN {column} {declaration}")
             connection.execute(
                 "UPDATE posts SET source_topic_id = topic_id WHERE source_topic_id = ''"
+            )
+            connection.execute(
+                """
+                INSERT OR IGNORE INTO content_snapshots(
+                    planet_id, source_topic_id, content_hash, payload, captured_at
+                )
+                SELECT planet_id, source_topic_id, content_hash, payload,
+                       COALESCE(fetched_at, discovered_at)
+                FROM posts WHERE snapshot_id IS NULL
+                """
+            )
+            connection.execute(
+                """
+                UPDATE posts
+                SET snapshot_id = (
+                    SELECT s.id FROM content_snapshots s
+                    WHERE s.planet_id = posts.planet_id
+                      AND s.source_topic_id = posts.source_topic_id
+                      AND s.content_hash = posts.content_hash
+                )
+                WHERE snapshot_id IS NULL
+                """
             )
             delivery_columns = {
                 str(row["name"])
@@ -352,6 +387,62 @@ class Storage:
         with self.connect() as connection:
             row = connection.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
         return default if row is None else json.loads(row["value"])
+
+    def save_content_snapshot(self, payload: PostPayload) -> ContentSnapshot:
+        serialized = json.dumps(
+            payload.to_dict(), ensure_ascii=False, separators=(",", ":")
+        ).encode("utf-8")
+        content_hash = hashlib.sha256(serialized).hexdigest()
+        captured_at = utc_now_iso()
+        encrypted_payload = self.protector.protect(serialized)
+        with self.transaction() as connection:
+            connection.execute(
+                """
+                INSERT OR IGNORE INTO content_snapshots(
+                    planet_id, source_topic_id, content_hash, payload, captured_at
+                ) VALUES(?, ?, ?, ?, ?)
+                """,
+                (
+                    payload.planet_id,
+                    payload.topic_id,
+                    content_hash,
+                    encrypted_payload,
+                    captured_at,
+                ),
+            )
+            row = connection.execute(
+                """
+                SELECT id, payload, content_hash, captured_at
+                FROM content_snapshots
+                WHERE planet_id = ? AND source_topic_id = ? AND content_hash = ?
+                """,
+                (payload.planet_id, payload.topic_id, content_hash),
+            ).fetchone()
+        assert row is not None
+        return self._content_snapshot_from_row(row)
+
+    def get_content_snapshot(self, snapshot_id: int) -> ContentSnapshot:
+        with self.connect() as connection:
+            row = connection.execute(
+                """
+                SELECT id, payload, content_hash, captured_at
+                FROM content_snapshots WHERE id = ?
+                """,
+                (snapshot_id,),
+            ).fetchone()
+        if row is None:
+            raise KeyError(snapshot_id)
+        return self._content_snapshot_from_row(row)
+
+    def _content_snapshot_from_row(self, row: sqlite3.Row) -> ContentSnapshot:
+        decrypted = self.protector.unprotect(row["payload"])
+        payload = PostPayload.from_dict(json.loads(decrypted.decode("utf-8")))
+        return ContentSnapshot(
+            snapshot_id=int(row["id"]),
+            payload=payload,
+            content_hash=str(row["content_hash"]),
+            captured_at=str(row["captured_at"]),
+        )
 
     def set_article_list_cache(
         self,
@@ -1207,6 +1298,20 @@ class Storage:
                 "UPDATE target_groups SET position = ? WHERE id = ?", (position, target_id)
             )
 
+    def enqueue_content_snapshot(
+        self,
+        snapshot_id: int,
+        encrypted_pages: Sequence[tuple[str, int, int]],
+        **kwargs: Any,
+    ) -> int:
+        snapshot = self.get_content_snapshot(snapshot_id)
+        return self.enqueue_post(
+            snapshot.payload,
+            encrypted_pages,
+            snapshot_id=snapshot.snapshot_id,
+            **kwargs,
+        )
+
     def enqueue_post(
         self,
         payload: PostPayload,
@@ -1217,6 +1322,7 @@ class Storage:
         route_ids: Sequence[str] | None = None,
         eligible_at: str | None = None,
         force_resend: bool = False,
+        snapshot_id: int | None = None,
     ) -> int:
         routes = self.enabled_routes_for_planet(
             payload.planet_id,
@@ -1241,6 +1347,8 @@ class Storage:
             raise ValueError("至少需要一条已启用且已验证的转发规则")
         if not encrypted_pages and not encrypted_files:
             raise ValueError("帖子至少需要一张渲染图片或一个 PDF 文件")
+        if snapshot_id is None:
+            snapshot_id = self.save_content_snapshot(payload).snapshot_id
         serialized = json.dumps(payload.to_dict(), ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         encrypted_payload = self.protector.protect(serialized)
         fingerprint = hashlib.sha256(
@@ -1259,8 +1367,8 @@ class Storage:
                 INSERT INTO posts(
                     topic_id, planet_id, owner_id, published_at, content_hash,
                     payload, state, discovered_at, source_topic_id, eligible_at,
-                    fetched_at, force_resend
-                ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    fetched_at, force_resend, snapshot_id
+                ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     stored_topic_id,
@@ -1275,6 +1383,7 @@ class Storage:
                     eligible_at,
                     now,
                     int(force_resend),
+                    snapshot_id,
                 ),
             )
             post_id = int(cursor.lastrowid)
@@ -1494,11 +1603,31 @@ class Storage:
 
     def get_post_payload(self, post_id: int) -> PostPayload:
         with self.connect() as connection:
-            row = connection.execute("SELECT payload FROM posts WHERE id = ?", (post_id,)).fetchone()
+            row = connection.execute(
+                """
+                SELECT COALESCE(s.payload, p.payload) AS payload
+                FROM posts p
+                LEFT JOIN content_snapshots s ON s.id = p.snapshot_id
+                WHERE p.id = ?
+                """,
+                (post_id,),
+            ).fetchone()
         if row is None:
             raise KeyError(post_id)
         decrypted = self.protector.unprotect(row["payload"])
         return PostPayload.from_dict(json.loads(decrypted.decode("utf-8")))
+
+    def get_post_content_snapshot(self, post_id: int) -> ContentSnapshot:
+        with self.connect() as connection:
+            row = connection.execute(
+                "SELECT snapshot_id FROM posts WHERE id = ?", (post_id,)
+            ).fetchone()
+        if row is None:
+            raise KeyError(post_id)
+        snapshot_id = row["snapshot_id"]
+        if snapshot_id is None:
+            raise ValueError("发送记录尚未关联内容快照")
+        return self.get_content_snapshot(int(snapshot_id))
 
     def get_post_state(self, post_id: int) -> PostState:
         with self.connect() as connection:

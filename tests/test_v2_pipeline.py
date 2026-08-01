@@ -10,6 +10,7 @@ from xingqiu_forwarder.paths import AppPaths
 from xingqiu_forwarder.renderer import RenderedPage
 from xingqiu_forwarder.security import EncryptedFileVault, PlaintextProtector
 from xingqiu_forwarder.storage import Storage
+from xingqiu_forwarder.topic_reader import TopicCandidate, TopicScope
 from xingqiu_forwarder.v2_pipeline import MultiPlanetPipeline
 
 
@@ -48,18 +49,37 @@ class FakeBrowser:
         self.failing = failing or set()
         self.snapshot_calls: list[str] = []
 
+    def discover_owner_topics(self, **_kwargs):
+        return tuple(
+            TopicCandidate(
+                item.payload.topic_id,
+                TopicScope(
+                    item.payload.planet_id,
+                    item.payload.planet_name,
+                    item.payload.owner_id,
+                    item.payload.owner_name,
+                ),
+                item.payload.published_at,
+                item.payload.text,
+            )
+            for item in self.posts
+        )
+
     def fetch_owner_posts(self, **_kwargs):
-        return list(self.posts)
+        raise AssertionError("v2 discovery must use TopicReader candidates")
 
     def fetch_post_snapshot(self, value: ExtractedPost) -> ExtractedPost:
         self.snapshot_calls.append(value.payload.topic_id)
         if value.payload.topic_id in self.failing:
             raise RuntimeError("评论未完整加载")
-        payload = PostPayload.from_dict(value.payload.to_dict())
+        full = next(
+            item for item in self.posts if item.payload.topic_id == value.payload.topic_id
+        )
+        payload = PostPayload.from_dict(full.payload.to_dict())
         payload.comments.append(
             PostComment("comment-1", "读者", "12:08", "最新评论")
         )
-        return ExtractedPost(payload, value.image_urls, (), value.pdf_files)
+        return ExtractedPost(payload, full.image_urls, (), full.pdf_files)
 
     def download_posts_images(self, posts, destination_root: Path):
         return {item.payload.topic_id: [] for item in posts}

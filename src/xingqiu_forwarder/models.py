@@ -187,6 +187,14 @@ class PostPayload:
 
 
 @dataclass(frozen=True)
+class ContentSnapshot:
+    snapshot_id: int
+    payload: PostPayload
+    content_hash: str
+    captured_at: str
+
+
+@dataclass(frozen=True)
 class Delivery:
     id: int
     post_id: int

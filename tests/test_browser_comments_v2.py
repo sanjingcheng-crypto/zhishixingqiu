@@ -7,6 +7,7 @@ import pytest
 
 from xingqiu_forwarder.browser import ExtractedPost, KnowledgePlanetBrowser
 from xingqiu_forwarder.models import PostPayload
+from xingqiu_forwarder.topic_reader import TopicCandidate, TopicScope
 from xingqiu_forwarder.zsxq_cli import ZsxqCliError
 
 
@@ -25,6 +26,33 @@ def fallback() -> ExtractedPost:
         ),
         ("https://img.example/body.png",),
         (),
+    )
+
+
+def test_browser_exposes_source_independent_topic_candidates() -> None:
+    cli = Mock()
+    cli.owner_topics.return_value = [
+        {
+            "topic_id": "topic-1",
+            "owner": {"user_id": "owner-1"},
+            "create_time": "2026-08-01T12:00:00+08:00",
+            "content": "列表摘要",
+        }
+    ]
+    browser = KnowledgePlanetBrowser.__new__(KnowledgePlanetBrowser)
+    browser.cli = cli
+
+    result = browser.discover_owner_topics(
+        "planet-1", "测试星球", "owner-1", "星主", limit=30
+    )
+
+    assert result == (
+        TopicCandidate(
+            "topic-1",
+            TopicScope("planet-1", "测试星球", "owner-1", "星主"),
+            "2026-08-01T12:00:00+08:00",
+            "列表摘要",
+        ),
     )
 
 
