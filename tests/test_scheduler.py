@@ -36,3 +36,24 @@ def test_scheduler_prefix_can_be_isolated_for_lifecycle_tests(monkeypatch) -> No
         r"XingqiuForwarderLifecycleTest\SkillCheck",
         r"XingqiuForwarderLifecycleTest\BrowserFallback",
     ]
+
+
+def test_scheduler_install_removes_partial_tasks_when_creation_fails() -> None:
+    scheduler = WindowsTaskScheduler(Path(r"C:\app.exe"))
+    calls: list[tuple[str, ...]] = []
+
+    def run(*arguments: str, allow_missing: bool = False) -> None:
+        calls.append(arguments)
+        if arguments[0] == "/Create" and "BrowserFallback" in arguments[2]:
+            raise RuntimeError("second task failed")
+
+    scheduler._run = run
+
+    with pytest.raises(RuntimeError, match="second task failed"):
+        scheduler.install(2, 1)
+
+    deleted = [arguments[2] for arguments in calls if arguments[0] == "/Delete"]
+    assert deleted == [
+        r"XingqiuForwarder\SkillCheck",
+        r"XingqiuForwarder\BrowserFallback",
+    ]

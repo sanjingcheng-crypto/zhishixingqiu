@@ -49,22 +49,26 @@ class WindowsTaskScheduler:
         ]
 
     def install(self, skill_minutes: int, browser_hours: int) -> None:
-        for task in self.definitions(skill_minutes, browser_hours):
-            self._run(
-                "/Create",
-                "/TN",
-                task.name,
-                "/TR",
-                task.command,
-                "/SC",
-                task.schedule,
-                "/MO",
-                str(task.interval),
-                "/RL",
-                "LIMITED",
-                "/IT",
-                "/F",
-            )
+        try:
+            for task in self.definitions(skill_minutes, browser_hours):
+                self._run(
+                    "/Create",
+                    "/TN",
+                    task.name,
+                    "/TR",
+                    task.command,
+                    "/SC",
+                    task.schedule,
+                    "/MO",
+                    str(task.interval),
+                    "/RL",
+                    "LIMITED",
+                    "/IT",
+                    "/F",
+                )
+        except Exception:
+            self.remove()
+            raise
 
     def remove(self) -> None:
         prefix = task_prefix()

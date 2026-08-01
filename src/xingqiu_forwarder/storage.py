@@ -623,6 +623,44 @@ class Storage:
         if cursor.rowcount != 1:
             raise ValueError("监控星球不存在")
 
+    def commit_monitor_activation(
+        self,
+        baselines: dict[str, Sequence[str]],
+    ) -> None:
+        """Commit every persistent monitor invariant as one database change."""
+        now = utc_now_iso()
+        with self.transaction() as connection:
+            for planet_id, topic_ids in baselines.items():
+                values = list(
+                    dict.fromkeys(str(item) for item in topic_ids if str(item))
+                )[:500]
+                cursor = connection.execute(
+                    """
+                    UPDATE monitored_planets
+                    SET baseline_topic_ids = ?, enabled = 1, updated_at = ?
+                    WHERE planet_id = ?
+                    """,
+                    (json.dumps(values), now, str(planet_id)),
+                )
+                if cursor.rowcount != 1:
+                    raise ValueError(f"监控星球不存在：{planet_id}")
+            for key, value in (
+                ("monitor_enabled", True),
+                ("onboarding_completed", True),
+            ):
+                connection.execute(
+                    """
+                    INSERT INTO settings(key, value, updated_at) VALUES(?, ?, ?)
+                    ON CONFLICT(key) DO UPDATE
+                    SET value=excluded.value, updated_at=excluded.updated_at
+                    """,
+                    (
+                        key,
+                        json.dumps(value, ensure_ascii=False, separators=(",", ":")),
+                        now,
+                    ),
+                )
+
     def set_planet_enabled(self, planet_id: str, enabled: bool) -> None:
         with self.transaction() as connection:
             row = connection.execute(

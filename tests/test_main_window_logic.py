@@ -15,6 +15,7 @@ from xingqiu_forwarder.browser import (
     WebIdentity,
 )
 from xingqiu_forwarder.models import DeliveryState, PostPayload, PostState
+from xingqiu_forwarder.monitor_activation import MonitorActivationError
 from xingqiu_forwarder.pipeline import ManualPostPreparation, PreparedFile
 from xingqiu_forwarder.renderer import RenderedPage
 from xingqiu_forwarder.target_group_config import (
@@ -174,137 +175,66 @@ def test_start_monitor_automatically_runs_missing_web_validation() -> None:
     window._enable_monitor.assert_not_called()
 
 
-def test_enable_monitor_initializes_owner_topic_baseline_before_scheduling(
+def test_enable_monitor_delegates_business_invariants_to_headless_service(
     monkeypatch,
 ) -> None:
     storage = _Storage()
-    storage.settings.update(
-        {
-            "known_topic_ids": ["old-topic"],
-            "owner_topic_baseline": None,
-            "skill_interval": 2,
-            "browser_interval": 1,
-        }
-    )
-    zsxq = Mock()
-    browser = Mock()
-    browser.discover_owner_topics.return_value = [
-        SimpleNamespace(topic_id="newest-topic"),
-        SimpleNamespace(topic_id="old-topic"),
-    ]
-    browser_factory = Mock(return_value=browser)
+    source = Mock()
     scheduler = Mock()
-    monkeypatch.setattr(
-        "xingqiu_forwarder.ui.main_window.WindowsTaskScheduler",
-        Mock(return_value=scheduler),
-    )
-    monkeypatch.setattr(
-        "xingqiu_forwarder.ui.main_window.KnowledgePlanetBrowser", browser_factory
-    )
-    window = SimpleNamespace(
-        context=SimpleNamespace(storage=storage, zsxq=zsxq, paths=Path("data")),
-        refresh_all=Mock(),
-    )
-
-    MainWindow._enable_monitor(window)
-
-    browser.discover_owner_topics.assert_called_once()
-    assert storage.settings["owner_topic_baseline"] == [
-        "newest-topic",
-        "old-topic",
-    ]
-    assert storage.settings["known_topic_ids"] == ["old-topic", "newest-topic"]
-    assert storage.settings["known_topic_baseline_initialized"] is True
-    assert storage.settings["owner_topic_observed_scope"]["account_id"] == "user-1"
-    assert storage.settings["owner_topic_observed_scope"]["group_id"] == "group-1"
-    assert storage.settings["owner_topic_observed_scope"]["topic_ids"] == [
-        "newest-topic",
-        "old-topic",
-    ]
-    assert storage.settings["monitor_enabled"] is True
-    scheduler.install.assert_called_once_with(2, 1)
-
-
-def test_enable_monitor_uses_web_fallback_when_cli_skill_is_disabled(monkeypatch) -> None:
-    storage = _Storage()
-    storage.settings.update(
-        {
-            "known_topic_ids": ["old-topic"],
-            "owner_topic_baseline": None,
-            "skill_interval": 2,
-            "browser_interval": 1,
-        }
-    )
-    zsxq = Mock()
-    zsxq.owner_topic_ids.side_effect = RuntimeError(
-        "error: get_group_topics: MCP tool error: skill permission is not enabled"
-    )
-    scheduler = Mock()
-    browser = Mock()
-    browser.discover_owner_topics.return_value = [SimpleNamespace(topic_id="web-topic")]
-    browser_factory = Mock(return_value=browser)
+    service = Mock()
+    service_factory = Mock(return_value=service)
     monkeypatch.setattr(
         "xingqiu_forwarder.ui.main_window.KnowledgePlanetBrowser",
-        browser_factory,
+        Mock(return_value=source),
     )
     monkeypatch.setattr(
         "xingqiu_forwarder.ui.main_window.WindowsTaskScheduler",
         Mock(return_value=scheduler),
     )
+    monkeypatch.setattr(
+        "xingqiu_forwarder.ui.main_window.MonitorActivationService",
+        service_factory,
+        raising=False,
+    )
     window = SimpleNamespace(
-        context=SimpleNamespace(
-            storage=storage,
-            zsxq=zsxq,
-            paths=Path("browser-profile"),
-        ),
+        context=SimpleNamespace(storage=storage, zsxq=Mock(), paths=Path("data")),
         refresh_all=Mock(),
     )
 
     MainWindow._enable_monitor(window)
 
-    browser_factory.assert_called_once_with(window.context.paths, cli=zsxq)
-    browser.discover_owner_topics.assert_called_once_with(
-        group_id="group-1",
-        group_name=storage.settings["planet_name"],
-        owner_id="owner-1",
-        owner_name=storage.settings["owner_name"],
-        limit=30,
+    service_factory.assert_called_once_with(storage, source, scheduler)
+    service.activate.assert_called_once_with()
+    window.refresh_all.assert_called_once_with()
+
+
+def test_enable_monitor_only_presents_headless_activation_error(monkeypatch) -> None:
+    service = Mock()
+    service.activate.side_effect = MonitorActivationError(
+        "baseline_failed", "无法建立监控基线：网络不可用"
     )
-    assert storage.settings["owner_topic_baseline"] == ["web-topic"]
-    assert storage.settings["known_topic_ids"] == ["old-topic", "web-topic"]
-    assert storage.settings["monitor_enabled"] is True
-    scheduler.install.assert_called_once_with(2, 1)
-
-
-def test_enable_monitor_stays_paused_when_topic_baseline_cannot_be_read(
-    monkeypatch,
-) -> None:
-    storage = _Storage()
-    storage.settings["owner_topic_baseline"] = None
-    zsxq = Mock()
-    browser = Mock()
-    browser.discover_owner_topics.side_effect = RuntimeError("网络暂不可用")
+    monkeypatch.setattr(
+        "xingqiu_forwarder.ui.main_window.MonitorActivationService",
+        Mock(return_value=service),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        "xingqiu_forwarder.ui.main_window.KnowledgePlanetBrowser", Mock()
+    )
+    monkeypatch.setattr(
+        "xingqiu_forwarder.ui.main_window.WindowsTaskScheduler", Mock()
+    )
     critical = Mock()
-    scheduler = Mock()
     monkeypatch.setattr(QMessageBox, "critical", critical)
-    monkeypatch.setattr(
-        "xingqiu_forwarder.ui.main_window.WindowsTaskScheduler",
-        Mock(return_value=scheduler),
-    )
-    monkeypatch.setattr(
-        "xingqiu_forwarder.ui.main_window.KnowledgePlanetBrowser",
-        Mock(return_value=browser),
-    )
     window = SimpleNamespace(
-        context=SimpleNamespace(storage=storage, zsxq=zsxq, paths=Path("data")),
+        context=SimpleNamespace(storage=_Storage(), zsxq=Mock(), paths=Path("data")),
         refresh_all=Mock(),
     )
 
     MainWindow._enable_monitor(window)
 
-    assert storage.settings["monitor_enabled"] is False
-    scheduler.install.assert_not_called()
-    critical.assert_called_once()
+    critical.assert_called_once_with(window, "监控启动失败", "无法建立监控基线：网络不可用")
+    window.refresh_all.assert_called_once_with()
 
 
 def test_unverifiable_web_account_is_accepted_from_group_access_without_prompt() -> None:

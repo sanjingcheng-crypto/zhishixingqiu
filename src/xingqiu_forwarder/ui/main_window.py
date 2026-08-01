@@ -57,6 +57,7 @@ from ..target_group_config import (
     read_target_group_file,
     write_target_group_folder,
 )
+from ..monitor_activation import MonitorActivationError, MonitorActivationService
 from ..topic_reader import TopicCandidate
 from ..version import APP_NAME, BUILD_EXPIRES_ON, VERSION
 from .browser_workers import BrowserLoginThread, UnifiedLoginResult, UnifiedLoginThread
@@ -1329,34 +1330,13 @@ class MainWindow(QWidget):
             self.context.storage.set_setting("monitor_enabled", False)
             self.refresh_all()
             return
-        required = ("planet_id", "planet_name", "owner_id", "owner_name")
-        if not all(self.context.storage.get_setting(key) for key in required):
-            QMessageBox.warning(self, "配置不完整", "请先选择知识星球并确认星主。")
-            return
-        if not any(
-            route.enabled for route in self.context.storage.list_forward_routes()
-        ):
-            QMessageBox.warning(self, "配置不完整", "请至少添加一条已启用的转发规则。")
-            return
-        if int(self.context.storage.get_setting("onboarding_version", 0) or 0) >= 2:
-            if not self.context.storage.get_setting("test_send_completed_at", ""):
-                QMessageBox.warning(self, "尚未测试微信", "请先向文件传输助手发送测试图。")
-                self.tabs.setCurrentIndex(2)
-                return
-        skill_user_id = str(self.context.storage.get_setting("skill_user_id", ""))
         web_user_id = str(self.context.storage.get_setting("web_user_id", ""))
-        if not skill_user_id:
-            QMessageBox.warning(self, "尚未登录知识星球", "请先点击“登录知识星球”完成账号登录和授权。")
-            return
         if not web_user_id:
             self.monitor_start_pending = True
             self.monitor_button.setEnabled(False)
             self._set_status("正在验证知识星球访问权限")
             self.tabs.setCurrentIndex(1)
             self._start_unified_login()
-            return
-        if skill_user_id != web_user_id:
-            QMessageBox.critical(self, "知识星球账号不一致", "知识星球授权与网页登录不是同一个账号，不能启动监控。")
             return
         self._enable_monitor()
 
@@ -1648,134 +1628,15 @@ class MainWindow(QWidget):
                 if parent != records_root and parent.exists() and not any(parent.iterdir()):
                     parent.rmdir()
 
-    @staticmethod
-    def _unique_topic_ids(values) -> list[str]:
-        return list(dict.fromkeys(str(value) for value in values if str(value)))
-
-    def _owner_topic_ids_for_monitor(
-        self,
-        *,
-        group_id: str,
-        group_name: str,
-        owner_id: str,
-        owner_name: str,
-    ) -> list[str]:
-        candidates = KnowledgePlanetBrowser(
-            self.context.paths, cli=self.context.zsxq
-        ).discover_owner_topics(
-            group_id=group_id,
-            group_name=group_name,
-            owner_id=owner_id,
-            owner_name=owner_name,
-            limit=30,
-        )
-        return MainWindow._unique_topic_ids(item.topic_id for item in candidates)
-
     def _enable_monitor(self) -> None:
-        list_routes = getattr(self.context.storage, "list_forward_routes", None)
-        routes = list_routes() if callable(list_routes) else []
-        duplicates = [route for route in routes if route.duplicate_of_route_id]
-        if duplicates:
-            QMessageBox.warning(
-                self,
-                "存在重复规则",
-                "请先在“转发规则”页处理标红的重复规则，再开始监控。",
-            )
-            return
-        enabled_routes = [route for route in routes if route.enabled]
-        if enabled_routes:
-            planets = {
-                planet.planet_id: planet
-                for planet in self.context.storage.list_monitored_planets()
-            }
-            for planet_id in dict.fromkeys(route.planet_id for route in enabled_routes):
-                planet = planets[planet_id]
-                if planet.baseline_topic_ids:
-                    continue
-                try:
-                    observed = MainWindow._owner_topic_ids_for_monitor(
-                        self,
-                        group_id=planet.planet_id,
-                        group_name=planet.planet_name,
-                        owner_id=planet.owner_id,
-                        owner_name=planet.owner_name,
-                    )
-                except Exception as error:
-                    QMessageBox.critical(
-                        self,
-                        "无法建立监控基线",
-                        f"暂时无法读取“{planet.planet_name}”的星主最新主题，监控尚未启动。\n\n{error}",
-                    )
-                    return
-                self.context.storage.set_planet_baseline(
-                    planet.planet_id, observed, enabled=True
-                )
-            self.context.storage.set_setting("monitor_enabled", True)
-            self.context.storage.set_setting("onboarding_completed", True)
-            try:
-                WindowsTaskScheduler().install(
-                    int(self.context.storage.get_setting("skill_interval", 2)),
-                    int(self.context.storage.get_setting("browser_interval", 1)),
-                )
-            except Exception as error:
-                self.context.storage.set_setting("monitor_enabled", False)
-                QMessageBox.critical(self, "任务计划创建失败", str(error))
-            self.refresh_all()
-            return
-        if self.context.storage.get_setting("owner_topic_baseline", None) is None:
-            group_id = str(self.context.storage.get_setting("planet_id", ""))
-            owner_id = str(self.context.storage.get_setting("owner_id", ""))
-            try:
-                observed = MainWindow._owner_topic_ids_for_monitor(
-                    self,
-                    group_id=group_id,
-                    group_name=str(self.context.storage.get_setting("planet_name", "")),
-                    owner_id=owner_id,
-                    owner_name=str(self.context.storage.get_setting("owner_name", "")),
-                )
-            except Exception as error:
-                QMessageBox.critical(
-                    self,
-                    "无法建立监控基线",
-                    f"暂时无法读取星主最新主题，监控尚未启动。\n\n{error}",
-                )
-                return
-            known = [
-                str(value)
-                for value in self.context.storage.get_setting("known_topic_ids", [])
-            ]
-            self.context.storage.set_setting("owner_topic_baseline", observed)
-            self.context.storage.set_setting("owner_topic_observed", observed)
-            self.context.storage.set_setting(
-                "owner_topic_observed_scope",
-                {
-                    "account_id": str(
-                        self.context.storage.get_setting("skill_user_id", "")
-                    ),
-                    "group_id": group_id,
-                    "owner_id": owner_id,
-                    "topic_ids": observed,
-                    "at": datetime.now().astimezone().isoformat(timespec="seconds"),
-                },
-            )
-            self.context.storage.set_setting(
-                "known_topic_ids",
-                (
-                    known
-                    + [topic_id for topic_id in observed if topic_id not in known]
-                )[-500:],
-            )
-            self.context.storage.set_setting("known_topic_baseline_initialized", True)
-        self.context.storage.set_setting("monitor_enabled", True)
-        self.context.storage.set_setting("onboarding_completed", True)
+        source = KnowledgePlanetBrowser(self.context.paths, cli=self.context.zsxq)
+        scheduler = WindowsTaskScheduler()
         try:
-            WindowsTaskScheduler().install(
-                int(self.context.storage.get_setting("skill_interval", 2)),
-                int(self.context.storage.get_setting("browser_interval", 1)),
-            )
-        except Exception as error:
-            self.context.storage.set_setting("monitor_enabled", False)
-            QMessageBox.critical(self, "任务计划创建失败", str(error))
+            MonitorActivationService(
+                self.context.storage, source, scheduler
+            ).activate()
+        except MonitorActivationError as error:
+            QMessageBox.critical(self, "监控启动失败", str(error))
         self.refresh_all()
 
     def _load_planets(self) -> None:
