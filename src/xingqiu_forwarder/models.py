@@ -29,6 +29,29 @@ class DeliveryState(StrEnum):
     CANCELLED = "cancelled"
 
 
+class SendSessionKind(StrEnum):
+    REAL = "real"
+    TEST = "test"
+
+
+class SendOutcome(StrEnum):
+    SENT = "sent"
+    PAUSED = "paused"
+    UNCERTAIN = "uncertain"
+    FAILED = "failed"
+    CANCELLED = "cancelled"
+
+
+class SendSessionState(StrEnum):
+    PENDING = "pending"
+    SENDING = "sending"
+    PAUSED = "paused"
+    UNCERTAIN = "uncertain"
+    FAILED = "failed"
+    COMPLETE = "complete"
+    CANCELLED = "cancelled"
+
+
 class TargetType(StrEnum):
     GROUP = "group"
     PERSON = "person"
@@ -186,3 +209,14 @@ class StoredPostAsset:
     media_type: str
     display_name: str
     byte_size: int
+
+
+@dataclass(frozen=True)
+class TestSendSession:
+    id: int
+    kind: SendSessionKind
+    state: SendSessionState
+    asset_path: Path
+    detail: str
+    created_at: str
+    updated_at: str

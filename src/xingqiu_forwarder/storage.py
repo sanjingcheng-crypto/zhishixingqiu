@@ -15,14 +15,19 @@ from .models import (
     MonitoredPlanet,
     PostPayload,
     PostState,
+    SendOutcome,
+    SendSessionKind,
+    SendSessionState,
     StoredPostAsset,
     TargetGroup,
     TargetType,
+    TestSendSession,
     ValidationStatus,
     WechatTarget,
     utc_now_iso,
 )
 from .security import Protector
+from .send_state import transition_send_session
 from .version import DATA_SCHEMA_VERSION
 
 
@@ -146,8 +151,19 @@ CREATE TABLE IF NOT EXISTS deliveries (
     UNIQUE(post_id, target_order, page_index)
 );
 
+CREATE TABLE IF NOT EXISTS test_send_sessions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind TEXT NOT NULL DEFAULT 'test',
+    state TEXT NOT NULL,
+    asset_path TEXT NOT NULL,
+    detail TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_posts_state ON posts(state, published_at);
 CREATE INDEX IF NOT EXISTS idx_deliveries_state ON deliveries(state, post_id, target_order, page_index);
+CREATE INDEX IF NOT EXISTS idx_test_send_sessions_state ON test_send_sessions(state, id);
 CREATE INDEX IF NOT EXISTS idx_routes_planet ON forward_routes(planet_id, enabled, position);
 CREATE INDEX IF NOT EXISTS idx_candidates_due ON topic_candidates(status, eligible_at, next_retry_at);
 """
@@ -168,8 +184,12 @@ class Storage:
         return connection
 
     def initialize(self) -> None:
-        with self.connect() as connection:
-            connection.executescript(SCHEMA)
+        connection = self.connect()
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            for statement in SCHEMA.split(";"):
+                if statement.strip():
+                    connection.execute(statement)
             page_columns = {
                 str(row["name"])
                 for row in connection.execute("PRAGMA table_info(pages)").fetchall()
@@ -220,6 +240,12 @@ class Storage:
                 "INSERT OR REPLACE INTO metadata(key, value) VALUES('schema_version', ?)",
                 (str(DATA_SCHEMA_VERSION),),
             )
+            connection.commit()
+        except Exception:
+            connection.rollback()
+            raise
+        finally:
+            connection.close()
 
     @staticmethod
     def _setting_from_connection(
@@ -1533,6 +1559,180 @@ class Storage:
             ).fetchone()
         return None if row is None else self._delivery_from_row(row)
 
+    def has_uncertain_delivery(self) -> bool:
+        with self.connect() as connection:
+            row = connection.execute(
+                """
+                SELECT 1 FROM deliveries WHERE state = ?
+                UNION ALL
+                SELECT 1 FROM test_send_sessions WHERE state = ?
+                LIMIT 1
+                """,
+                (DeliveryState.UNCERTAIN, SendSessionState.UNCERTAIN),
+            ).fetchone()
+        return row is not None
+
+    def unresolved_real_delivery(self) -> Delivery | None:
+        with self.connect() as connection:
+            row = connection.execute(
+                """
+                SELECT d.*, p.topic_id
+                FROM deliveries d
+                JOIN posts p ON p.id = d.post_id
+                WHERE d.state = ?
+                ORDER BY d.updated_at, d.id
+                LIMIT 1
+                """,
+                (DeliveryState.UNCERTAIN,),
+            ).fetchone()
+        return None if row is None else self._delivery_from_row(row)
+
+    def recover_interrupted_deliveries(self) -> int:
+        """Turn crash-interrupted sends into persistent manual checkpoints."""
+        now = utc_now_iso()
+        detail = "应用在发送过程中退出，发送结果待确认"
+        with self.transaction() as connection:
+            rows = connection.execute(
+                "SELECT id, post_id FROM deliveries WHERE state = ?",
+                (DeliveryState.SENDING,),
+            ).fetchall()
+            if not rows:
+                return 0
+            connection.execute(
+                """
+                UPDATE deliveries SET state = ?, error = ?, updated_at = ?
+                WHERE state = ?
+                """,
+                (DeliveryState.UNCERTAIN, detail, now, DeliveryState.SENDING),
+            )
+            for post_id in {int(row["post_id"]) for row in rows}:
+                connection.execute(
+                    "UPDATE posts SET state = ?, last_error = ? WHERE id = ?",
+                    (PostState.NEEDS_ATTENTION, detail, post_id),
+                )
+        return len(rows)
+
+    def create_test_send_session(self, asset_path: Path) -> TestSendSession:
+        now = utc_now_iso()
+        active_states = (
+            SendSessionState.PENDING,
+            SendSessionState.SENDING,
+            SendSessionState.PAUSED,
+            SendSessionState.UNCERTAIN,
+        )
+        with self.transaction() as connection:
+            placeholders = ",".join("?" for _ in active_states)
+            active = connection.execute(
+                f"SELECT 1 FROM test_send_sessions WHERE state IN ({placeholders}) LIMIT 1",
+                active_states,
+            ).fetchone()
+            if active:
+                raise ValueError("当前已有测试发送会话")
+            cursor = connection.execute(
+                """
+                INSERT INTO test_send_sessions(kind, state, asset_path, detail, created_at, updated_at)
+                VALUES(?, ?, ?, '', ?, ?)
+                """,
+                (
+                    SendSessionKind.TEST,
+                    SendSessionState.PENDING,
+                    str(asset_path),
+                    now,
+                    now,
+                ),
+            )
+            session_id = int(cursor.lastrowid)
+            row = connection.execute(
+                "SELECT * FROM test_send_sessions WHERE id = ?", (session_id,)
+            ).fetchone()
+        return self._test_send_session_from_row(row)
+
+    def active_test_send_session(self) -> TestSendSession | None:
+        states = (
+            SendSessionState.PENDING,
+            SendSessionState.SENDING,
+            SendSessionState.PAUSED,
+            SendSessionState.UNCERTAIN,
+        )
+        placeholders = ",".join("?" for _ in states)
+        with self.connect() as connection:
+            row = connection.execute(
+                f"""
+                SELECT * FROM test_send_sessions
+                WHERE state IN ({placeholders}) ORDER BY id DESC LIMIT 1
+                """,
+                states,
+            ).fetchone()
+        return None if row is None else self._test_send_session_from_row(row)
+
+    def begin_test_send_session(self, session_id: int) -> TestSendSession:
+        with self.transaction() as connection:
+            row = self._test_send_session_row(connection, session_id)
+            if row["state"] not in (SendSessionState.PENDING, SendSessionState.PAUSED):
+                raise ValueError("只有待发送或已暂停的测试发送会话可以开始")
+            now = utc_now_iso()
+            connection.execute(
+                "UPDATE test_send_sessions SET state = ?, detail = '', updated_at = ? WHERE id = ?",
+                (SendSessionState.SENDING, now, session_id),
+            )
+            values = dict(row)
+            values.update(state=SendSessionState.SENDING, detail="", updated_at=now)
+        return self._test_send_session_from_mapping(values)
+
+    def finish_test_send_session(
+        self, session_id: int, outcome: SendOutcome, detail: str = ""
+    ) -> None:
+        with self.transaction() as connection:
+            row = self._test_send_session_row(connection, session_id)
+            target = transition_send_session(SendSessionState(str(row["state"])), outcome)
+            connection.execute(
+                "UPDATE test_send_sessions SET state = ?, detail = ?, updated_at = ? WHERE id = ?",
+                (target, detail, utc_now_iso(), session_id),
+            )
+
+    def cancel_test_send_session(self, session_id: int) -> None:
+        with self.transaction() as connection:
+            row = self._test_send_session_row(connection, session_id)
+            if row["state"] not in (SendSessionState.PENDING, SendSessionState.PAUSED):
+                raise ValueError("当前测试发送会话不能取消")
+            connection.execute(
+                "UPDATE test_send_sessions SET state = ?, detail = '', updated_at = ? WHERE id = ?",
+                (SendSessionState.CANCELLED, utc_now_iso(), session_id),
+            )
+
+    def resolve_test_send_session(self, session_id: int, *, was_sent: bool) -> None:
+        target = SendSessionState.COMPLETE if was_sent else SendSessionState.PENDING
+        with self.transaction() as connection:
+            row = self._test_send_session_row(connection, session_id)
+            if row["state"] != SendSessionState.UNCERTAIN:
+                raise ValueError("该测试发送不是发送结果待确认状态")
+            connection.execute(
+                "UPDATE test_send_sessions SET state = ?, detail = '', updated_at = ? WHERE id = ?",
+                (target, utc_now_iso(), session_id),
+            )
+
+    def recover_interrupted_test_send_sessions(self) -> int:
+        detail = "应用在测试发送过程中退出，发送结果待确认"
+        with self.transaction() as connection:
+            rows = connection.execute(
+                "SELECT id FROM test_send_sessions WHERE state = ?",
+                (SendSessionState.SENDING,),
+            ).fetchall()
+            if rows:
+                connection.execute(
+                    """
+                    UPDATE test_send_sessions SET state = ?, detail = ?, updated_at = ?
+                    WHERE state = ?
+                    """,
+                    (
+                        SendSessionState.UNCERTAIN,
+                        detail,
+                        utc_now_iso(),
+                        SendSessionState.SENDING,
+                    ),
+                )
+        return len(rows)
+
     def begin_delivery(self, delivery_id: int) -> Delivery:
         now = utc_now_iso()
         with self.transaction() as connection:
@@ -1795,6 +1995,33 @@ class Storage:
         if row is None:
             raise KeyError(delivery_id)
         return row
+
+    @staticmethod
+    def _test_send_session_row(
+        connection: sqlite3.Connection, session_id: int
+    ) -> sqlite3.Row:
+        row = connection.execute(
+            "SELECT * FROM test_send_sessions WHERE id = ?", (session_id,)
+        ).fetchone()
+        if row is None:
+            raise KeyError(session_id)
+        return row
+
+    @staticmethod
+    def _test_send_session_from_row(row: sqlite3.Row) -> TestSendSession:
+        return Storage._test_send_session_from_mapping(dict(row))
+
+    @staticmethod
+    def _test_send_session_from_mapping(row: dict[str, Any]) -> TestSendSession:
+        return TestSendSession(
+            id=int(row["id"]),
+            kind=SendSessionKind(str(row["kind"])),
+            state=SendSessionState(str(row["state"])),
+            asset_path=Path(str(row["asset_path"])),
+            detail=str(row["detail"] or ""),
+            created_at=str(row["created_at"]),
+            updated_at=str(row["updated_at"]),
+        )
 
     def _refresh_all_post_states(self, connection: sqlite3.Connection) -> None:
         for row in connection.execute("SELECT id FROM posts"):

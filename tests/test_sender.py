@@ -108,6 +108,35 @@ def test_sender_does_not_automatically_retry_wechat_failure(tmp_path: Path) -> N
     assert storage.next_pending_delivery() is None
 
 
+def test_sender_blocks_other_posts_while_a_send_is_uncertain(tmp_path: Path) -> None:
+    wechat = FakeWechat()
+    storage, vault, first_post_id, sender = configured(tmp_path, wechat)
+    first = storage.next_pending_delivery(first_post_id)
+    assert first is not None
+    storage.begin_delivery(first.id)
+    storage.mark_delivery_failed(first.id, "发送结果待确认", uncertain=True)
+    second_asset = vault.store("topic-two/page-01.png.dpapi", b"second-image")
+    second_post_id = storage.enqueue_manual_post(
+        PostPayload(
+            topic_id="topic-two",
+            planet_id="planet",
+            planet_name="星球",
+            owner_id="owner",
+            owner_name="星主",
+            published_at="2026-07-29T13:00:00+08:00",
+            text="第二篇正文",
+        ),
+        "topic-two#manual#test",
+        [(str(second_asset), 1080, 1200)],
+    )
+
+    result = sender.send_next(lambda: False, post_id=second_post_id)
+
+    assert result.status == "blocked"
+    assert "待确认" in result.detail
+    assert wechat.calls == []
+
+
 def test_sender_can_target_manual_post_while_an_older_post_is_pending(tmp_path: Path) -> None:
     wechat = FakeWechat()
     storage, vault, older_post_id, sender = configured(tmp_path, wechat)
