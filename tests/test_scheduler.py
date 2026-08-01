@@ -24,6 +24,16 @@ def test_scheduler_builds_one_shot_worker_definitions() -> None:
     assert all("app.exe\"" in item.command for item in definitions)
 
 
+def test_scheduler_maps_twenty_four_hour_fallback_to_daily_schedule() -> None:
+    scheduler = WindowsTaskScheduler(Path(r"C:\app.exe"))
+
+    definitions = scheduler.definitions(skill_minutes=2, browser_hours=24)
+
+    fallback = definitions[1]
+    assert fallback.schedule == "DAILY"
+    assert fallback.interval == 1
+
+
 @pytest.mark.parametrize("skill,browser", [(1, 1), (61, 1), (2, 0), (2, 25)])
 def test_scheduler_rejects_out_of_range_intervals(skill: int, browser: int) -> None:
     scheduler = WindowsTaskScheduler(Path(r"C:\app.exe"))
