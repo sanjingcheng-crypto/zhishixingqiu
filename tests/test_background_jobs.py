@@ -179,3 +179,24 @@ def test_switch_login_rejects_old_identity_after_retry() -> None:
             switch_account=True,
             previous_user_id="user-1",
         ).execute(CancellationToken(), lambda _value: None)
+
+
+def test_switch_login_defers_cancel_through_web_relogin_checkpoint() -> None:
+    token = CancellationToken()
+    browser = Mock()
+    browser.authorize_skill_oauth.return_value = ZsxqIdentity("user-2", "新用户")
+    browser.check_login.side_effect = lambda _group_id: (
+        token.cancel() or (_ for _ in ()).throw(BrowserLoginRequired("登录失效"))
+    )
+    browser.login_interactive.return_value = WebIdentity("user-2", "新用户")
+    cli = Mock()
+    cli.begin_device_authorization.return_value = DeviceAuthorization(
+        "code", "one", "https://example.test/one"
+    )
+
+    result = UnifiedLoginJob(
+        browser, cli, "group-1", switch_account=True
+    ).execute(token, lambda _value: None)
+
+    assert result.web_identity == WebIdentity("user-2", "新用户")
+    assert token.cancelled is False

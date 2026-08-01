@@ -145,7 +145,8 @@ class UnifiedLoginJob:
                         lambda: self.browser.check_login(self.group_id)
                     )
                 except BrowserLoginRequired:
-                    cancellation.checkpoint()
+                    if not self.switch_account:
+                        cancellation.checkpoint()
                     progress("网页登录已失效，请在专用浏览器重新登录")
                     web_identity = external_call(
                         lambda: self.browser.login_interactive(
