@@ -196,6 +196,49 @@ def test_validation_recovers_when_default_action_reports_transient_com_error(
     match.click_input.assert_called_once_with()
 
 
+def test_target_details_capture_stable_identity_before_switching_chat(
+    monkeypatch,
+) -> None:
+    main_window = Mock()
+    search_edit = Mock()
+    main_window.descendants.return_value = [search_edit]
+    result_list = Mock()
+    match = Mock()
+    match.window_text.return_value = "我爱我家"
+    match.class_name.return_value = "mmui::SearchContentCellView"
+    match.element_info.runtime_id = None
+    match.element_info.handle = None
+    result_list.children.return_value = [match]
+    main_window.child_window.return_value.wait.return_value = result_list
+    main_window.child_window.return_value.window_text.return_value = "我爱我家"
+    tools = Mock()
+    tools.is_group_chat.return_value = True
+    adapter = _adapter(monkeypatch, main_window, tools)
+    switched = False
+
+    def rectangle():
+        if switched:
+            raise RuntimeError(-2147220991, "事件无法调用任何订户")
+        return SimpleNamespace(left=10, top=20, right=30, bottom=40)
+
+    def switch_chat() -> None:
+        nonlocal switched
+        switched = True
+
+    match.rectangle.side_effect = rectangle
+    legacy = Mock()
+    legacy.DoDefaultAction.side_effect = switch_chat
+    monkeypatch.setattr(
+        "xingqiu_forwarder.wechat.uia_defs.get_elem_interface",
+        Mock(return_value=legacy),
+    )
+
+    validation = adapter.validate_target_details("我爱我家")
+
+    assert validation.display_name == "我爱我家"
+    assert validation.stable_key == repr((10, 20, 30, 40, "我爱我家"))
+
+
 def test_target_validation_retries_transient_uia_event_error(monkeypatch) -> None:
     adapter = PyWeixinAdapter(runtime_root=Mock())
     expected = (Mock(), Mock())

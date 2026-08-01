@@ -231,6 +231,7 @@ class PyWeixinAdapter:
             raise WechatTargetNotFound(f"未找到：{name}")
         if len(matches) > 1:
             raise WechatDuplicateTarget(f"存在多个同名聊天：{name}")
+        stable_key = repr(self._control_identity(matches[0]))
         main_window.set_focus()
         legacy = uia_defs.get_elem_interface(
             matches[0].element_info.element,
@@ -265,7 +266,6 @@ class PyWeixinAdapter:
         is_group = bool(Tools.is_group_chat(main_window))
         if require_group is True and not is_group:
             raise WechatTargetNotGroup(f"目标不是微信群：{name}")
-        stable_key = repr(self._control_identity(matches[0]))
         return main_window, WechatTargetValidation(
             display_name=name,
             target_type=TargetType.GROUP if is_group else TargetType.PERSON,
