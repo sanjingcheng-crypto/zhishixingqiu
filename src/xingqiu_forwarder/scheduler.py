@@ -56,8 +56,8 @@ class WindowsTaskScheduler:
             ScheduledTask(
                 name=f"{task_prefix()}\\BrowserFallback",
                 command=self._worker_command("worker", "check-browser"),
-                schedule="HOURLY",
-                interval=browser_hours,
+                schedule="DAILY" if browser_hours == 24 else "HOURLY",
+                interval=1 if browser_hours == 24 else browser_hours,
             ),
         ]
 
