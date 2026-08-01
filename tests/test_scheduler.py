@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from pathlib import Path
 from unittest.mock import Mock
+from uuid import uuid4
 
 import pytest
 
@@ -41,6 +42,23 @@ def test_scheduler_prefix_can_be_isolated_for_lifecycle_tests(monkeypatch) -> No
         r"XingqiuForwarderLifecycleTest\SkillCheck",
         r"XingqiuForwarderLifecycleTest\BrowserFallback",
     ]
+
+
+def test_scheduler_capture_treats_missing_localized_windows_tasks_as_absent(
+    monkeypatch,
+) -> None:
+    prefix = f"XingqiuForwarderMissingTest{uuid4().hex}"
+    monkeypatch.setenv("XINGQIU_FORWARDER_TASK_PREFIX", prefix)
+    scheduler = WindowsTaskScheduler(Path(r"C:\app.exe"))
+
+    snapshot = scheduler.capture()
+
+    assert snapshot == SchedulerSnapshot(
+        (
+            ScheduledTaskState(f"{prefix}\\SkillCheck", None),
+            ScheduledTaskState(f"{prefix}\\BrowserFallback", None),
+        )
+    )
 
 
 def test_scheduler_install_removes_partial_tasks_when_creation_fails() -> None:

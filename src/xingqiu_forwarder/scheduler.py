@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import locale
 import os
 import subprocess
 import sys
@@ -144,7 +145,7 @@ class WindowsTaskScheduler:
             ["schtasks.exe", *arguments],
             capture_output=True,
             text=True,
-            encoding="utf-8",
+            encoding=locale.getpreferredencoding(False),
             errors="replace",
             check=False,
             creationflags=subprocess.CREATE_NO_WINDOW,
